@@ -1,0 +1,11 @@
+﻿feature,lasso_coef,lasso_abs,selected
+TC,0.0,0.0,False
+TG,0.0,0.0,False
+LDL_C,0.0,0.0,False
+HDL_C,0.0,0.0,False
+glucose,0.0,0.0,False
+uric_acid,0.0,0.0,False
+BMI,0.0,0.0,False
+ADL_total,0.0,0.0,False
+IADL_total,0.0,0.0,False
+ACT_total,0.0,0.0,False

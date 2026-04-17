@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+output/logs/*.log
+data/processed/*.csv
+!data/processed/.gitkeep
+.DS_Store
+.venv/

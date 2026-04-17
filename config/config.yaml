@@ -1,0 +1,76 @@
+paths:
+  raw_data: "data/raw/附件1：样例数据.xlsx"
+  sheet_name: null
+  cleaned_data: "data/processed/cleaned.csv"
+  modeling_data: "data/processed/modeling.csv"
+  tables_dir: "output/tables"
+  figures_dir: "output/figures"
+  logs_dir: "output/logs"
+  docs_dir: "docs"
+
+analysis:
+  random_seed: 42
+  test_size: 0.3
+  p_threshold: 0.05
+  cv_folds: 5
+
+constitution:
+  labels:
+    1: "平和质"
+    2: "气虚质"
+    3: "阳虚质"
+    4: "阴虚质"
+    5: "痰湿质"
+    6: "湿热质"
+    7: "血瘀质"
+    8: "气郁质"
+    9: "特禀质"
+  reference: 1  # 以平和质为 OR 参考基线
+  tanshi_label: 5
+
+age_group:
+  labels:
+    1: "40-49"
+    2: "50-59"
+    3: "60-69"
+    4: "70-79"
+    5: "80-89"
+
+clinical_reference:
+  # 附表 1 临床正常范围（用于 EDA 异常率与血脂异常规则）
+  TC:   [3.1, 6.2]
+  TG:   [0.56, 1.7]
+  LDL_C: [2.07, 3.1]
+  HDL_C: [1.04, 1.55]
+  glucose: [3.9, 6.1]
+  uric_acid_male:   [208, 428]
+  uric_acid_female: [155, 357]
+  BMI: [18.5, 23.9]
+
+intervention:
+  # 附表 2 中医调理
+  tcm_cost: {1: 30, 2: 80, 3: 130}           # 元/月
+  tcm_thresholds: {level1_max: 58, level2_max: 61}  # s<59→1；59≤s<62→2；s≥62→3
+  # 附表 3 活动干预
+  activity_cost_per_session: {1: 3, 2: 5, 3: 8}   # 元/次
+  activity_minutes:         {1: 10, 2: 20, 3: 30}
+  freq_range: [1, 10]              # 每周次数
+  weeks_per_month: 4
+  total_months: 6
+  total_weeks: 24
+  budget_cap: 2000
+  # 下降率公式参数：d(k,f) = 0 if f<5 else base_per_level*(k-1) + base_per_extra_freq*(f-5)
+  drop_per_level: 0.03
+  drop_per_extra_freq: 0.01
+  freq_baseline: 5
+
+# 备用：通用中文字体列表（matplotlib 从头到尾尝试）
+# Ubuntu 上 Noto CJK .ttc 里的 SC 样式 matplotlib 按 name 识别不到，使用同一字体文件
+# 下能识别的 JP 条目（同样包含中文字形，实测可正常渲染中文）。
+fonts:
+  - "Noto Sans CJK SC"
+  - "Noto Sans CJK JP"
+  - "Noto Serif CJK JP"
+  - "WenQuanYi Zen Hei"
+  - "SimHei"
+  - "Microsoft YaHei"
