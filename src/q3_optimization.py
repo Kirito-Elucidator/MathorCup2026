@@ -1,0 +1,355 @@
+"""Problem 3: 6-month intervention optimisation for 痰湿 (constitution=5) patients.
+
+Decision variables (Phase 3a — period-fixed strategy):
+  · k ∈ {1,2,3}     activity intensity (10/20/30 min/session; cost 3/5/8 元/次)
+  · f ∈ {1..10}     weekly frequency
+  · ℓ_m ∈ {1,2,3}   TCM level **auto-mapped** from the month's starting 痰湿积分
+                    (<59 → 1, 59–61 → 2, ≥62 → 3; cost 30/80/130 元/月)
+
+Dynamics (题目口径)::
+    d(k, f) = 0                                    if f < 5
+    d(k, f) = 0.03·(k-1) + 0.01·(f-5)              if f ≥ 5
+    s_{m+1} = s_m · (1 - d)          (6 months × 4 weeks)
+
+Monthly cost::
+    C_m = TCM_cost[ℓ_m] + 4 · f · ACT_cost[k]
+    TotalCost = Σ_m C_m ≤ 2000   (hard budget constraint)
+
+Age constraint: 40–59 → k ∈ {1,2,3}; 60–79 → k ∈ {1,2}; 80–89 → k = 1.
+Activity constraint: ACT<40 → k=1; 40–59 → k∈{1,2}; ≥60 → k∈{1,2,3}.
+
+For each 痰湿 patient we **enumerate all feasible (k,f)** (≤ 30 combos),
+simulate 24 weeks, and pick the one minimising s^{TS}_6 subject to
+TotalCost ≤ 2000. Ties broken by lower cost.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from .preprocess import build_clean_dataset
+from .utils import ROOT, ensure_dir, load_config, setup_logger, setup_matplotlib_zh
+
+
+# Cost tables (kept in code for transparency; config holds the authoritative copy)
+TCM_COST = {1: 30, 2: 80, 3: 130}
+ACT_COST = {1: 3, 2: 5, 3: 8}
+ACT_MINUTES = {1: 10, 2: 20, 3: 30}
+WEEKS_PER_MONTH = 4
+TOTAL_MONTHS = 6
+BUDGET = 2000
+
+
+def tcm_level_from_score(s: float) -> int:
+    """s<59→1, 59≤s<62→2, s≥62→3."""
+    if s < 59:
+        return 1
+    if s < 62:
+        return 2
+    return 3
+
+
+def drop_rate(k: int, f: int) -> float:
+    if f < 5:
+        return 0.0
+    return 0.03 * (k - 1) + 0.01 * (f - 5)
+
+
+def age_allowed_k(age_group: int) -> set[int]:
+    # age_group 1=40-49, 2=50-59, 3=60-69, 4=70-79, 5=80-89
+    if age_group in (1, 2):
+        return {1, 2, 3}
+    if age_group in (3, 4):
+        return {1, 2}
+    return {1}
+
+
+def act_allowed_k(act: float) -> set[int]:
+    if act < 40:
+        return {1}
+    if act < 60:
+        return {1, 2}
+    return {1, 2, 3}
+
+
+def feasible_actions(age_group: int, act_score: float) -> list[tuple[int, int]]:
+    ks = age_allowed_k(age_group) & act_allowed_k(act_score)
+    return [(k, f) for k in sorted(ks) for f in range(1, 11)]
+
+
+def simulate(
+    s0: float,
+    k: int,
+    f: int,
+    months: int = TOTAL_MONTHS,
+) -> dict:
+    """Run 6-month simulation under fixed (k,f).  Returns dict with trajectory,
+    monthly costs (including auto-mapped TCM level), and total cost."""
+    d = drop_rate(k, f)
+    s = s0
+    trajectory: list[float] = [s]
+    monthly_costs: list[float] = []
+    monthly_tcm_levels: list[int] = []
+    for _ in range(months):
+        level = tcm_level_from_score(s)
+        cost = TCM_COST[level] + WEEKS_PER_MONTH * f * ACT_COST[k]
+        monthly_tcm_levels.append(level)
+        monthly_costs.append(cost)
+        s = s * (1.0 - d)
+        trajectory.append(s)
+    return {
+        "k": k,
+        "f": f,
+        "drop_rate_monthly": d,
+        "s_trajectory": trajectory,
+        "s_final": trajectory[-1],
+        "s_reduction": s0 - trajectory[-1],
+        "s_reduction_pct": (s0 - trajectory[-1]) / s0 if s0 > 0 else 0.0,
+        "tcm_levels": monthly_tcm_levels,
+        "monthly_costs": monthly_costs,
+        "total_cost": float(sum(monthly_costs)),
+        "activity_minutes_total": ACT_MINUTES[k] * f * WEEKS_PER_MONTH * months,
+    }
+
+
+def optimize_patient(row: pd.Series) -> dict:
+    """Find (k*, f*) minimising s6 with TotalCost ≤ 2000; tie-break by lower cost."""
+    s0 = float(row["s_tanshi"])
+    age_group = int(row["age_group"])
+    act = float(row["ACT_total"])
+    actions = feasible_actions(age_group, act)
+
+    all_results: list[dict] = []
+    for k, f in actions:
+        r = simulate(s0, k, f)
+        r["sample_id"] = int(row["sample_id"])
+        r["s0"] = s0
+        r["age_group"] = age_group
+        r["ACT_total"] = act
+        r["feasible_budget"] = r["total_cost"] <= BUDGET
+        all_results.append(r)
+
+    feas = [r for r in all_results if r["feasible_budget"]]
+    if not feas:
+        # Degenerate: not possible under this budget — pick lowest-cost action
+        chosen = min(all_results, key=lambda r: r["total_cost"])
+        chosen["optimal_note"] = "no-feasible-under-budget"
+    else:
+        chosen = min(feas, key=lambda r: (r["s_final"], r["total_cost"]))
+        chosen["optimal_note"] = "optimal"
+    return {"chosen": chosen, "all": all_results}
+
+
+def run_optimization(df: pd.DataFrame, logger) -> tuple[pd.DataFrame, pd.DataFrame]:
+    tanshi = df[df["constitution_label"] == 5].copy().reset_index(drop=True)
+    logger.info("痰湿 cohort n=%d", len(tanshi))
+
+    chosen_rows: list[dict] = []
+    all_rows: list[dict] = []
+    for _, row in tanshi.iterrows():
+        res = optimize_patient(row)
+        chosen_rows.append(res["chosen"])
+        all_rows.extend(res["all"])
+
+    def flatten(r: dict) -> dict:
+        return {
+            "sample_id": r["sample_id"],
+            "age_group": r["age_group"],
+            "ACT_total": r["ACT_total"],
+            "s0": r["s0"],
+            "k": r["k"],
+            "f": r["f"],
+            "drop_rate_monthly": r["drop_rate_monthly"],
+            "s_final": r["s_final"],
+            "s_reduction": r["s_reduction"],
+            "s_reduction_pct": r["s_reduction_pct"],
+            "total_cost": r["total_cost"],
+            "feasible_budget": r.get("feasible_budget", True),
+            "optimal_note": r.get("optimal_note", ""),
+            **{f"s_m{m}": r["s_trajectory"][m] for m in range(TOTAL_MONTHS + 1)},
+            **{f"cost_m{m+1}": r["monthly_costs"][m] for m in range(TOTAL_MONTHS)},
+            **{f"tcm_m{m+1}": r["tcm_levels"][m] for m in range(TOTAL_MONTHS)},
+        }
+
+    chosen_df = pd.DataFrame([flatten(r) for r in chosen_rows])
+    all_df = pd.DataFrame([flatten(r) for r in all_rows])
+    return chosen_df, all_df
+
+
+def feature_to_plan_mapping(chosen_df: pd.DataFrame) -> pd.DataFrame:
+    """Group optimal (k,f) by (age_group, s0 bucket, ACT bucket); return plan mode."""
+    d = chosen_df.copy()
+    d["s0_bucket"] = pd.cut(
+        d["s0"], bins=[-np.inf, 50, 55, 59, 62, np.inf],
+        labels=["<50", "50-54", "55-58", "59-61", ">=62"],
+    )
+    d["ACT_bucket"] = pd.cut(
+        d["ACT_total"], bins=[-np.inf, 40, 60, np.inf],
+        labels=["<40", "40-59", ">=60"],
+    )
+    grp = (
+        d.groupby(["age_group", "s0_bucket", "ACT_bucket"], observed=True)
+        .agg(
+            n=("sample_id", "count"),
+            k_mode=("k", lambda x: int(x.mode().iloc[0])),
+            f_mode=("f", lambda x: int(x.mode().iloc[0])),
+            s_final_mean=("s_final", "mean"),
+            total_cost_mean=("total_cost", "mean"),
+            s_reduction_pct_mean=("s_reduction_pct", "mean"),
+        )
+        .reset_index()
+    )
+    return grp
+
+
+def sample_report(chosen_df: pd.DataFrame, all_df: pd.DataFrame, ids: list[int]) -> str:
+    lines = ["# 样本 1 / 2 / 3 最优 6 个月干预方案\n"]
+    for sid in ids:
+        sub = chosen_df[chosen_df["sample_id"] == sid]
+        if sub.empty:
+            lines.append(f"## 样本 ID={sid}: 非痰湿体质，本题不适用。\n")
+            continue
+        r = sub.iloc[0]
+        lines.append(f"## 样本 ID={sid}")
+        lines.append(
+            f"- 初始痰湿积分 s0 = {r['s0']:.0f}；年龄组 {int(r['age_group'])}；"
+            f"活动量表总分 {r['ACT_total']:.0f}"
+        )
+        lines.append(
+            f"- **最优方案**：活动强度 k*={int(r['k'])}（每次 {ACT_MINUTES[int(r['k'])]} 分钟），"
+            f"每周频次 f*={int(r['f'])} 次"
+        )
+        lines.append(
+            f"- 预期月下降率 d = {r['drop_rate_monthly']:.3f}；"
+            f"6 月末积分 s6 = {r['s_final']:.2f}（累计下降 "
+            f"{r['s_reduction']:.2f}，约 {r['s_reduction_pct']:.1%}）"
+        )
+        lines.append(
+            f"- 总成本 = {r['total_cost']:.0f} 元（预算 ≤ {BUDGET}）；"
+            f"月调理级别序列 = {[int(r[f'tcm_m{m+1}']) for m in range(TOTAL_MONTHS)]}"
+        )
+        # top 5 candidate comparison — hand-render Markdown to avoid tabulate dep
+        cand = all_df[(all_df["sample_id"] == sid) & (all_df["feasible_budget"])].copy()
+        cand = cand.sort_values(["s_final", "total_cost"]).head(5)
+        lines.append("\n前 5 组候选（按 s6 升序，再按成本升序）：\n")
+        lines.append("| k | f | d | s6 | total_cost |")
+        lines.append("|---|---|---|---|---|")
+        for _, c in cand.iterrows():
+            lines.append(
+                f"| {int(c['k'])} | {int(c['f'])} | "
+                f"{c['drop_rate_monthly']:.3f} | {c['s_final']:.2f} | "
+                f"{c['total_cost']:.0f} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def plot_plan_distribution(chosen_df: pd.DataFrame, fig_dir: Path) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+    ax = axes[0]
+    k_counts = chosen_df["k"].value_counts().sort_index()
+    ax.bar(k_counts.index.astype(str), k_counts.values, color="#4c78a8")
+    for i, v in enumerate(k_counts.values):
+        ax.text(i, v + 1, str(v), ha="center")
+    ax.set_title("最优活动强度 k* 分布（痰湿 cohort）")
+    ax.set_xlabel("k*"); ax.set_ylabel("患者数")
+
+    ax = axes[1]
+    f_counts = chosen_df["f"].value_counts().sort_index()
+    ax.bar(f_counts.index.astype(str), f_counts.values, color="#f28e2b")
+    for i, v in enumerate(f_counts.values):
+        ax.text(i, v + 1, str(v), ha="center")
+    ax.set_title("最优周频次 f* 分布")
+    ax.set_xlabel("f*"); ax.set_ylabel("患者数")
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q3_plan_distribution.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_cost_vs_reduction(chosen_df: pd.DataFrame, fig_dir: Path) -> None:
+    fig, ax = plt.subplots(figsize=(6.5, 4.5))
+    sc = ax.scatter(
+        chosen_df["total_cost"], chosen_df["s_reduction_pct"] * 100,
+        c=chosen_df["k"], cmap="viridis", s=34, alpha=0.85, edgecolor="white",
+    )
+    cb = plt.colorbar(sc, ax=ax, ticks=[1, 2, 3])
+    cb.set_label("活动强度 k*")
+    ax.axvline(BUDGET, linestyle="--", color="#c0392b", lw=0.8, label="预算 2000")
+    ax.set_xlabel("6 月总成本 (元)")
+    ax.set_ylabel("痰湿积分下降幅度 (%)")
+    ax.set_title("Pareto: 总成本 vs 下降幅度（痰湿 cohort）")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q3_pareto_cost_vs_reduction.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_sample_trajectories(all_df: pd.DataFrame, ids: list[int], fig_dir: Path) -> None:
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    colors = {1: "#1b9e77", 2: "#d95f02", 3: "#7570b3"}
+    months = list(range(TOTAL_MONTHS + 1))
+    for sid in ids:
+        sub = all_df[all_df["sample_id"] == sid]
+        if sub.empty:
+            continue
+        # Plot optimal trajectory for this sample
+        best = sub[sub["feasible_budget"]].sort_values(["s_final", "total_cost"]).iloc[0]
+        traj = [best[f"s_m{m}"] for m in months]
+        ax.plot(months, traj, "-o", color=colors.get(int(best["k"]), "#333"),
+                label=f"ID={sid}  k*={int(best['k'])}, f*={int(best['f'])}")
+    ax.set_xlabel("月")
+    ax.set_ylabel("痰湿积分 s^TS")
+    ax.set_title("样本 1/2/3 — 最优方案下 6 个月轨迹")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q3_sample_trajectories.png", dpi=150)
+    plt.close(fig)
+
+
+def main() -> None:
+    cfg = load_config()
+    setup_matplotlib_zh(cfg.get("fonts", []))
+    logger = setup_logger("q3", Path(cfg["paths"]["logs_dir"]) / "q3.log")
+    tables_dir = ensure_dir(cfg["paths"]["tables_dir"])
+    fig_dir = ensure_dir(cfg["paths"]["figures_dir"])
+
+    df = build_clean_dataset(cfg, logger)
+
+    chosen_df, all_df = run_optimization(df, logger)
+    logger.info("Chosen plans: %d patients", len(chosen_df))
+    logger.info("k* distribution: %s", chosen_df["k"].value_counts().sort_index().to_dict())
+    logger.info("f* distribution: %s", chosen_df["f"].value_counts().sort_index().to_dict())
+    logger.info("Total-cost stats: min=%.0f mean=%.0f max=%.0f",
+                chosen_df["total_cost"].min(), chosen_df["total_cost"].mean(),
+                chosen_df["total_cost"].max())
+    logger.info("Reduction stats: mean=%.3f max=%.3f",
+                chosen_df["s_reduction_pct"].mean(), chosen_df["s_reduction_pct"].max())
+
+    chosen_df.to_csv(tables_dir / "q3_all_patients_plans.csv",
+                     index=False, encoding="utf-8-sig")
+    all_df.to_csv(tables_dir / "q3_full_enumeration.csv",
+                  index=False, encoding="utf-8-sig")
+
+    # Feature-to-plan mapping
+    mapping = feature_to_plan_mapping(chosen_df)
+    mapping.to_csv(tables_dir / "q3_feature_to_plan_mapping.csv",
+                   index=False, encoding="utf-8-sig")
+    logger.info("Feature->plan mapping rows=%d", len(mapping))
+
+    # Sample 1/2/3 report
+    report = sample_report(chosen_df, all_df, ids=[1, 2, 3])
+    (tables_dir / "q3_sample_1_2_3.md").write_text(report, encoding="utf-8")
+    logger.info("Sample 1/2/3 report written.")
+
+    # Figures
+    plot_plan_distribution(chosen_df, fig_dir)
+    plot_cost_vs_reduction(chosen_df, fig_dir)
+    plot_sample_trajectories(all_df, [1, 2, 3], fig_dir)
+
+
+if __name__ == "__main__":
+    main()
