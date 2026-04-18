@@ -250,6 +250,190 @@ def apriori_high_risk(df: pd.DataFrame, high_mask: np.ndarray, tables_dir: Path)
     return freq
 
 
+def stage1_hard_rule(df: pd.DataFrame) -> pd.Series:
+    """批 4 · 阶段 1 硬规则 → "高" 风险（数据敏感版）：
+      · 至少 3 项血脂指标异常（TC>6.2, TG>1.7, LDL>3.1, HDL<1.04 中 ≥3 命中），OR
+      · 任一项异常 AND 痰湿积分 ≥ 60 AND 活动总分 < 40（体质 + 低活动共病）。
+    选阈依据：本队列血脂分布整体右移（TC>6.2=48%、TG>1.7=51%），
+    单项甚至"严重值"阈值捕获占比超过 30%，金字塔形态需以"多指标共现"界定高层。
+    返回与 df 同索引的布尔 Series，True = 阶段 1 判高。
+    """
+    TC_h, TG_h, LDL_h, HDL_l = 6.2, 1.7, 3.1, 1.04
+    abn_TC = df["TC"] > TC_h
+    abn_TG = df["TG"] > TG_h
+    abn_LDL = df["LDL_C"] > LDL_h
+    abn_HDL = df["HDL_C"] < HDL_l
+    n_abn = abn_TC.astype(int) + abn_TG.astype(int) + abn_LDL.astype(int) + abn_HDL.astype(int)
+    any_abn = n_abn >= 1
+    comorbid = any_abn & (df["s_tanshi"] >= 60) & (df["ACT_total"] < 40)
+    return (n_abn >= 3) | comorbid
+
+
+def two_stage_risk_level(df: pd.DataFrame, seed: int, cv_folds: int,
+                         tables_dir: Path, fig_dir: Path, logger) -> pd.DataFrame:
+    """批 4 · 两阶段分级：
+      阶段 1 硬规则 → 高；阶段 2 在**非高子集**用预警特征 Logistic，Youden 阈值切中/低。
+    输出 `q2_two_stage_predictions.csv`、`q2_two_stage_thresholds.json`、
+         `q2_two_stage_distribution.png`。
+    """
+    stage1_high = stage1_hard_rule(df)
+    stage1_mask = stage1_high.values
+
+    # Stage 2: fit early-warning Logistic on non-high subset, target = y_hyperlipid
+    X_ew_all, y_ew_all, feat_ew = build_early_warning_matrix(df)
+    non_high_idx = np.where(~stage1_mask)[0]
+    X_sub = X_ew_all.iloc[non_high_idx].reset_index(drop=True)
+    y_sub = y_ew_all.iloc[non_high_idx].reset_index(drop=True)
+
+    # CV AUC on the non-high subset
+    cv_sub = cv_auc_brier(X_sub, y_sub, seed, cv_folds)
+    # Full-sample fit for prob + coef
+    continuous = [c for c in X_sub.columns if not c.startswith("dummy_") and c not in BASE_COVARIATES]
+    scaler = StandardScaler().fit(X_sub[continuous].values)
+    Xs = X_sub.copy()
+    Xs[continuous] = scaler.transform(X_sub[continuous].values)
+    m = sm.Logit(y_sub, sm.add_constant(Xs)).fit(disp=False, method="bfgs", maxiter=200)
+    prob_sub = m.predict(sm.add_constant(Xs)).values
+
+    # Youden threshold on the sub-sample (阶段 2 内部)
+    if y_sub.sum() > 0 and y_sub.sum() < len(y_sub):
+        fpr, tpr, thr = roc_curve(y_sub.values, prob_sub)
+        j = tpr - fpr
+        idx = int(np.argmax(j))
+        tau = float(thr[idx])
+        youden = float(j[idx])
+        sub_auc = roc_auc_score(y_sub.values, prob_sub)
+    else:
+        tau = 0.5
+        youden = float("nan")
+        sub_auc = float("nan")
+
+    # Assign levels
+    levels = np.array(["低"] * len(df), dtype=object)
+    levels[stage1_mask] = "高"
+    # prob_sub 对应 non_high_idx，按顺序回填
+    mid_mask_in_sub = prob_sub >= tau
+    for local_i, global_i in enumerate(non_high_idx):
+        if mid_mask_in_sub[local_i]:
+            levels[global_i] = "中"
+        else:
+            levels[global_i] = "低"
+
+    out = df[["sample_id", "constitution_label", "s_tanshi", "ACT_total",
+              "TC", "TG", "LDL_C", "HDL_C", "y_hyperlipid"]].copy()
+    out["stage1_high"] = stage1_mask
+    out["stage2_prob"] = np.nan
+    out.loc[~stage1_mask, "stage2_prob"] = prob_sub
+    out["two_stage_level"] = levels
+    out.to_csv(tables_dir / "q2_two_stage_predictions.csv", index=False, encoding="utf-8-sig")
+
+    # Distribution + per-level positive rate
+    counts = pd.Series(levels).value_counts().reindex(["低", "中", "高"]).fillna(0).astype(int)
+    pos_rate = (
+        out.groupby("two_stage_level")["y_hyperlipid"].agg(["count", "mean"])
+        .reset_index().rename(columns={"mean": "pos_rate"})
+    )
+    pos_rate.to_csv(tables_dir / "q2_two_stage_level_positive_rate.csv",
+                    index=False, encoding="utf-8-sig")
+
+    # Thresholds + metadata
+    meta = {
+        "stage1_n_high": int(stage1_mask.sum()),
+        "stage1_high_pos_rate": float(df.loc[stage1_mask, "y_hyperlipid"].mean()) if stage1_mask.sum() else float("nan"),
+        "stage2_n_subset": int((~stage1_mask).sum()),
+        "stage2_tau_youden": tau,
+        "stage2_youden_j": youden,
+        "stage2_auc_insample": sub_auc,
+        "stage2_cv_auc_mean": cv_sub["auc_mean"],
+        "stage2_cv_auc_std": cv_sub["auc_std"],
+        "stage2_cv_brier_mean": cv_sub["brier_mean"],
+        "stage2_cv_brier_std": cv_sub["brier_std"],
+        "level_counts": counts.to_dict(),
+        "level_pos_rate": pos_rate.set_index("two_stage_level")["pos_rate"].to_dict(),
+    }
+    (tables_dir / "q2_two_stage_thresholds.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    # Coefficients of the stage-2 Logistic (standardised)
+    conf = np.exp(m.conf_int())
+    coef_df = pd.DataFrame({
+        "feature": m.params.index, "beta": m.params.values, "p_value": m.pvalues.values,
+        "OR": np.exp(m.params.values),
+        "OR_low": conf[0].values, "OR_high": conf[1].values,
+    })
+    coef_df.to_csv(tables_dir / "q2_two_stage_stage2_coefficients.csv",
+                   index=False, encoding="utf-8-sig")
+
+    # Plot: distribution + positive rates
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
+    ax = axes[0]
+    ax.bar(counts.index, counts.values, color=["#59a14f", "#f28e2b", "#e15759"])
+    for i, v in enumerate(counts.values):
+        ax.text(i, v + 5, f"{v} ({v/len(levels):.1%})", ha="center", fontsize=10)
+    ax.set_title("批 4 — 两阶段分级 人数分布")
+    ax.set_ylabel("样本数")
+
+    ax = axes[1]
+    pr = pos_rate.set_index("two_stage_level").reindex(["低", "中", "高"])
+    ax.bar(pr.index, pr["pos_rate"], color=["#59a14f", "#f28e2b", "#e15759"])
+    for i, v in enumerate(pr["pos_rate"]):
+        ax.text(i, v + 0.02, f"{v:.1%}", ha="center", fontsize=10)
+    ax.axhline(0.793, ls="--", color="k", lw=0.8, label="全样本阳性率 79.3%")
+    ax.set_ylim(0, 1.05)
+    ax.set_title("批 4 — 各级阳性率")
+    ax.set_ylabel("P(y_hyperlipid=1)")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q2_two_stage_distribution.png", dpi=150)
+    plt.close(fig)
+
+    logger.info("批4 两阶段分布: %s", counts.to_dict())
+    logger.info("批4 两阶段阳性率: %s", pr["pos_rate"].to_dict())
+    logger.info("批4 阶段2 τ(Youden)=%.3f, in-sample AUC=%.3f, CV AUC=%.3f±%.3f",
+                tau, sub_auc, cv_sub["auc_mean"], cv_sub["auc_std"])
+    return out
+
+
+def apriori_high_risk_twostage(df: pd.DataFrame, stage1_high_mask: np.ndarray,
+                                tables_dir: Path) -> pd.DataFrame:
+    """批 4 · 对"两阶段阶段 1 高"组重算 Apriori（与 Logistic 高组对照）。"""
+    from mlxtend.frequent_patterns import apriori
+
+    all_items = _build_item_matrix(df).astype(bool)
+    sub_items = all_items.loc[stage1_high_mask]
+    n_all = len(all_items)
+    n_high = int(stage1_high_mask.sum())
+
+    freq_high = apriori(sub_items, min_support=0.10, use_colnames=True, max_len=3)
+    freq_all = apriori(all_items, min_support=0.01, use_colnames=True, max_len=3)
+
+    def key(s):
+        return " ∧ ".join(sorted(s))
+
+    base = {key(row.itemsets): row.support for row in freq_all.itertuples()}
+    rows = []
+    for row in freq_high.itertuples():
+        name = key(row.itemsets)
+        s_high = row.support
+        s_all = base.get(name, float("nan"))
+        lift = s_high / s_all if s_all and s_all > 0 else float("nan")
+        conf = (s_high * n_high) / (s_all * n_all) if s_all and s_all > 0 else float("nan")
+        rows.append({
+            "itemset": name,
+            "support_in_high": s_high,
+            "support_in_all": s_all,
+            "lift": lift,
+            "P(high|itemset)": conf,
+            "count_high": int(round(s_high * n_high)),
+            "count_all": int(round(s_all * n_all)) if s_all == s_all else -1,
+        })
+    freq = pd.DataFrame(rows).sort_values("lift", ascending=False)
+    freq.to_csv(tables_dir / "q2_high_risk_itemsets_twostage.csv",
+                index=False, encoding="utf-8-sig")
+    return freq
+
+
 def plot_roc(y_true: np.ndarray, prob: np.ndarray, auc: float, fig_dir: Path) -> None:
     fpr, tpr, _ = roc_curve(y_true, prob)
     fig, ax = plt.subplots(figsize=(5.5, 5))
@@ -403,6 +587,15 @@ def main() -> None:
         logger.info("Top frequent high-risk itemsets:\n%s", top.to_string(index=False))
     else:
         logger.warning("High-risk group too small (n=%d) for Apriori.", int(high_mask.sum()))
+
+    # ---------- 批 4 · 两阶段分级 + 对应 Apriori ----------
+    two_stage_df = two_stage_risk_level(df, seed, cfg["analysis"]["cv_folds"],
+                                        tables_dir, fig_dir, logger)
+    ts_high_mask = two_stage_df["stage1_high"].values
+    if ts_high_mask.sum() >= 20:
+        freq_ts = apriori_high_risk_twostage(df, ts_high_mask, tables_dir)
+        logger.info("批4 两阶段'高'组 Apriori top-10（按 lift 降序）:\n%s",
+                    freq_ts.head(10).to_string(index=False))
 
 
 if __name__ == "__main__":

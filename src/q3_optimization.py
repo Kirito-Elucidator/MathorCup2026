@@ -52,10 +52,10 @@ def tcm_level_from_score(s: float) -> int:
     return 3
 
 
-def drop_rate(k: int, f: int) -> float:
+def drop_rate(k: int, f: int, a: float = 0.03, b: float = 0.01) -> float:
     if f < 5:
         return 0.0
-    return 0.03 * (k - 1) + 0.01 * (f - 5)
+    return a * (k - 1) + b * (f - 5)
 
 
 def age_allowed_k(age_group: int) -> set[int]:
@@ -75,16 +75,15 @@ def act_allowed_k(act: float) -> set[int]:
     return {1, 2, 3}
 
 
-#: 现实性约束：每周最多 7 天、每天至多 1 次训练，故 f ≤ 7。
-#: 审稿修复：之前用 f∈{1..10} 导致最优方案出现"每周 10 次"，对中老年低活动
-#: 人群脱离实际。题目 `freq_range=[1,10]` 作为**可行上界**，我们在模型中
-#: 取更保守的 7（每日至多一次）作为实际约束。
-FREQ_MAX = 7
+#: 主版本 f 上限：回到题面 `freq_range=[1,10]`。每日至多 1 次（f≤7）与
+#: 每周 10 次作为敏感性维度对比（见 frequency_sensitivity()）。
+FREQ_MAX = 10
 
 
-def feasible_actions(age_group: int, act_score: float) -> list[tuple[int, int]]:
+def feasible_actions(age_group: int, act_score: float,
+                     freq_max: int = FREQ_MAX) -> list[tuple[int, int]]:
     ks = age_allowed_k(age_group) & act_allowed_k(act_score)
-    return [(k, f) for k in sorted(ks) for f in range(1, FREQ_MAX + 1)]
+    return [(k, f) for k in sorted(ks) for f in range(1, freq_max + 1)]
 
 
 def simulate(
@@ -92,10 +91,12 @@ def simulate(
     k: int,
     f: int,
     months: int = TOTAL_MONTHS,
+    a: float = 0.03,
+    b: float = 0.01,
 ) -> dict:
     """Run 6-month simulation under fixed (k,f).  Returns dict with trajectory,
     monthly costs (including auto-mapped TCM level), and total cost."""
-    d = drop_rate(k, f)
+    d = drop_rate(k, f, a=a, b=b)
     s = s0
     trajectory: list[float] = [s]
     monthly_costs: list[float] = []
@@ -122,12 +123,12 @@ def simulate(
     }
 
 
-def optimize_patient(row: pd.Series) -> dict:
+def optimize_patient(row: pd.Series, freq_max: int = FREQ_MAX) -> dict:
     """Find (k*, f*) minimising s6 with TotalCost ≤ 2000; tie-break by lower cost."""
     s0 = float(row["s_tanshi"])
     age_group = int(row["age_group"])
     act = float(row["ACT_total"])
-    actions = feasible_actions(age_group, act)
+    actions = feasible_actions(age_group, act, freq_max=freq_max)
 
     all_results: list[dict] = []
     for k, f in actions:
@@ -150,14 +151,15 @@ def optimize_patient(row: pd.Series) -> dict:
     return {"chosen": chosen, "all": all_results}
 
 
-def run_optimization(df: pd.DataFrame, logger) -> tuple[pd.DataFrame, pd.DataFrame]:
+def run_optimization(df: pd.DataFrame, logger,
+                     freq_max: int = FREQ_MAX) -> tuple[pd.DataFrame, pd.DataFrame]:
     tanshi = df[df["constitution_label"] == 5].copy().reset_index(drop=True)
-    logger.info("痰湿 cohort n=%d", len(tanshi))
+    logger.info("痰湿 cohort n=%d（freq_max=%d）", len(tanshi), freq_max)
 
     chosen_rows: list[dict] = []
     all_rows: list[dict] = []
     for _, row in tanshi.iterrows():
-        res = optimize_patient(row)
+        res = optimize_patient(row, freq_max=freq_max)
         chosen_rows.append(res["chosen"])
         all_rows.extend(res["all"])
 
@@ -294,6 +296,99 @@ def plot_cost_vs_reduction(chosen_df: pd.DataFrame, fig_dir: Path) -> None:
     plt.close(fig)
 
 
+def frequency_sensitivity(
+    df: pd.DataFrame, logger, tables_dir: Path, fig_dir: Path,
+    freq_maxes: tuple[int, ...] = (5, 7, 10),
+    sample_ids: tuple[int, ...] = (1, 2, 3),
+) -> pd.DataFrame:
+    """批1：跑 f_max∈{5,7,10}，输出 cohort-level 与样本 1/2/3 的对比表。
+
+    不改主 pipeline 的最优解（主版本 = FREQ_MAX=10）。此函数只负责
+    生成敏感性对照数据。
+    """
+    rows = []
+    sample_rows = []
+    for fmax in freq_maxes:
+        chosen_df, _ = run_optimization(df, logger, freq_max=fmax)
+        n = len(chosen_df)
+        feas_ct = int(chosen_df["feasible_budget"].sum())
+        rows.append({
+            "freq_max": fmax,
+            "n_cohort": n,
+            "n_feasible": feas_ct,
+            "n_feasible_pct": feas_ct / n if n else 0.0,
+            "k1_count": int((chosen_df["k"] == 1).sum()),
+            "k2_count": int((chosen_df["k"] == 2).sum()),
+            "k3_count": int((chosen_df["k"] == 3).sum()),
+            "f_mode": int(chosen_df["f"].mode().iloc[0]),
+            "f_mean": float(chosen_df["f"].mean()),
+            "total_cost_mean": float(chosen_df["total_cost"].mean()),
+            "total_cost_max": float(chosen_df["total_cost"].max()),
+            "reduction_pct_mean": float(chosen_df["s_reduction_pct"].mean()),
+            "reduction_pct_max": float(chosen_df["s_reduction_pct"].max()),
+        })
+        for sid in sample_ids:
+            sub = chosen_df[chosen_df["sample_id"] == sid]
+            if sub.empty:
+                continue
+            r = sub.iloc[0]
+            sample_rows.append({
+                "freq_max": fmax,
+                "sample_id": sid,
+                "s0": float(r["s0"]),
+                "age_group": int(r["age_group"]),
+                "ACT_total": float(r["ACT_total"]),
+                "k_star": int(r["k"]),
+                "f_star": int(r["f"]),
+                "d_monthly": float(r["drop_rate_monthly"]),
+                "s6": float(r["s_final"]),
+                "reduction_pct": float(r["s_reduction_pct"]),
+                "total_cost": float(r["total_cost"]),
+            })
+
+    out = pd.DataFrame(rows)
+    out.to_csv(tables_dir / "q3_freq_sensitivity.csv",
+               index=False, encoding="utf-8-sig")
+    sample_out = pd.DataFrame(sample_rows)
+    sample_out.to_csv(tables_dir / "q3_freq_sensitivity_samples.csv",
+                      index=False, encoding="utf-8-sig")
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4))
+    ax = axes[0]
+    ax.bar(out["freq_max"].astype(str),
+           out["reduction_pct_mean"] * 100, color="#4c78a8",
+           label="cohort 均值")
+    ax.bar(out["freq_max"].astype(str),
+           out["reduction_pct_max"] * 100, color="#f28e2b",
+           alpha=0.45, label="cohort 最大")
+    for i, (m, mx) in enumerate(zip(out["reduction_pct_mean"],
+                                     out["reduction_pct_max"])):
+        ax.text(i, m * 100 + 0.8, f"{m:.1%}", ha="center", fontsize=9)
+    ax.set_xlabel("f 上限")
+    ax.set_ylabel("6 月积分下降幅度 (%)")
+    ax.set_title("批1 — f 上限敏感性（痰湿 cohort, n=278）")
+    ax.legend()
+
+    ax = axes[1]
+    colors = {1: "#1b9e77", 2: "#d95f02", 3: "#7570b3"}
+    for sid in sample_ids:
+        sub = sample_out[sample_out["sample_id"] == sid]
+        ax.plot(sub["freq_max"], sub["reduction_pct"] * 100,
+                "-o", label=f"样本 {sid}",
+                color=colors.get(int(sub["k_star"].iloc[0]), "#333"))
+    ax.set_xlabel("f 上限")
+    ax.set_ylabel("下降幅度 (%)")
+    ax.set_title("批1 — 样本 1/2/3 在不同 f 上限下的下降幅度")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q3_freq_sensitivity.png", dpi=150)
+    plt.close(fig)
+
+    logger.info("批1 frequency_sensitivity:\n%s", out.to_string(index=False))
+    logger.info("批1 sample sensitivity:\n%s", sample_out.to_string(index=False))
+    return out
+
+
 def plot_sample_trajectories(all_df: pd.DataFrame, ids: list[int], fig_dir: Path) -> None:
     fig, ax = plt.subplots(figsize=(7, 4.5))
     colors = {1: "#1b9e77", 2: "#d95f02", 3: "#7570b3"}
@@ -356,6 +451,9 @@ def main() -> None:
     plot_plan_distribution(chosen_df, fig_dir)
     plot_cost_vs_reduction(chosen_df, fig_dir)
     plot_sample_trajectories(all_df, [1, 2, 3], fig_dir)
+
+    # 批1 — f 上限敏感性（5 / 7 / 10 对比）
+    frequency_sensitivity(df, logger, tables_dir, fig_dir)
 
 
 if __name__ == "__main__":

@@ -120,6 +120,83 @@ def subset_spearman_tanshi(df: pd.DataFrame, tables_dir: Path) -> pd.DataFrame:
     return out
 
 
+def _cliffs_delta(x: np.ndarray, y: np.ndarray) -> float:
+    """Cliff's δ 效应量：P(X>Y)−P(X<Y)。值域 [−1, 1]。"""
+    nx, ny = len(x), len(y)
+    if nx == 0 or ny == 0:
+        return float("nan")
+    # ranks-based O((n+m) log(n+m))
+    xs = np.sort(x)
+    # for each y value, count xs strictly greater / smaller
+    gt = np.searchsorted(xs, y, side="right")  # count xs <= y
+    lt = np.searchsorted(xs, y, side="left")   # count xs < y
+    # xs > y = nx - gt ;  xs < y = lt ;  pair count nx*ny
+    gt_total = int((nx - gt).sum())
+    lt_total = int(lt.sum())
+    return (gt_total - lt_total) / (nx * ny)
+
+
+def profile_tanshi_cohort(df: pd.DataFrame, tables_dir: Path, fig_dir: Path) -> pd.DataFrame:
+    """批 2：**画像指标** — 痰湿体质 (label=5) 人群 vs 其余 8 体质在血常规/活动/年龄/BMI
+    上的差异（Welch t + Mann–Whitney U + Cliff's δ，BH-FDR 校正）。
+
+    与上面的 `screen_tanshi_severity()` 的**连续预测**命题不同：这里回答"痰湿
+    人群在临床指标上与非痰湿人群**整体上**是否不同"，是一个比"预测连续积分"
+    更宽松、也更贴近临床描述的问法。
+    """
+    features = CANDIDATE_FEATURES + ["BMI", "age_group"]
+    # BMI 已经在 CANDIDATE_FEATURES 里（blood features）—— 避免重复
+    features = list(dict.fromkeys(features))
+    tanshi_mask = df["constitution_label"] == 5
+    rows = []
+    for f in features:
+        a = df.loc[tanshi_mask, f].to_numpy(dtype=float)
+        b = df.loc[~tanshi_mask, f].to_numpy(dtype=float)
+        t_stat, t_p = stats.ttest_ind(a, b, equal_var=False)
+        u_stat, u_p = stats.mannwhitneyu(a, b, alternative="two-sided")
+        pooled_sd = np.sqrt(((len(a) - 1) * a.var(ddof=1) +
+                             (len(b) - 1) * b.var(ddof=1)) / (len(a) + len(b) - 2))
+        cohen_d = (a.mean() - b.mean()) / pooled_sd if pooled_sd > 0 else float("nan")
+        delta = _cliffs_delta(a, b)
+        rows.append({
+            "feature": f,
+            "n_tanshi": int(len(a)),
+            "n_other": int(len(b)),
+            "mean_tanshi": float(a.mean()),
+            "mean_other": float(b.mean()),
+            "median_tanshi": float(np.median(a)),
+            "median_other": float(np.median(b)),
+            "welch_t": float(t_stat),
+            "welch_p": float(t_p),
+            "mwu_p": float(u_p),
+            "cohens_d": float(cohen_d),
+            "cliffs_delta": float(delta),
+        })
+    out = pd.DataFrame(rows)
+    # BH-FDR on the Welch p-values
+    _, q_welch, *_ = multipletests(out["welch_p"].values, method="fdr_bh")
+    _, q_mwu, *_ = multipletests(out["mwu_p"].values, method="fdr_bh")
+    out["welch_q_bh"] = q_welch
+    out["mwu_q_bh"] = q_mwu
+    out["sig_welch_q05"] = out["welch_q_bh"] < 0.05
+    out["sig_mwu_q05"] = out["mwu_q_bh"] < 0.05
+    out = out.sort_values("cliffs_delta", key=lambda s: s.abs(), ascending=False)
+    out.to_csv(tables_dir / "q1a_tanshi_profile.csv", index=False, encoding="utf-8-sig")
+
+    # Plot: effect-size (Cliff's δ) bar with q<0.05 colored red
+    fig, ax = plt.subplots(figsize=(8, 5))
+    plot_df = out.sort_values("cliffs_delta")
+    colors = ["#e45756" if s else "#bab0ac" for s in plot_df["sig_welch_q05"]]
+    ax.barh(plot_df["feature"], plot_df["cliffs_delta"], color=colors)
+    ax.axvline(0, color="k", lw=0.8)
+    ax.set_xlabel("Cliff's δ  (痰湿 − 非痰湿，正 = 痰湿更高)")
+    ax.set_title("批 2 — 痰湿 vs 非痰湿画像差异（红色 BH-FDR q<0.05）")
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q1a_tanshi_profile.png", dpi=150)
+    plt.close(fig)
+    return out
+
+
 def logit_cv_auc(X: pd.DataFrame, y: pd.Series, seed: int, k: int = 5) -> dict:
     """Out-of-sample CV AUC + Brier for the Q1B statsmodels-style logistic on full candidate set."""
     features = list(X.columns)
@@ -141,6 +218,113 @@ def logit_cv_auc(X: pd.DataFrame, y: pd.Series, seed: int, k: int = 5) -> dict:
     return {"cv_auc_mean": float(np.mean(aucs)), "cv_auc_std": float(np.std(aucs)),
             "cv_brier_mean": float(np.mean(briers)), "cv_brier_std": float(np.std(briers)),
             "folds": k}
+
+
+def joint_wald_constitution(df: pd.DataFrame, tables_dir: Path) -> dict:
+    """批 3 · 第一半：对二分类 y_hyperlipid Logistic 中 8 个体质哑变量做
+    **整体 Wald 检验**（H0: 8 个非参考哑变量系数联合为 0）。
+
+    单个哑变量 p 值都 > 0.1 不等于"体质整体无效"；联合检验对分散信号更敏感。
+    """
+    dummy_cols = [f"dummy_{name}" for name in CONSTITUTION_SHORT if name != "s_pinghe"]
+    covariates = ["age_group", "gender", "smoking", "drinking", "BMI", "TC", "TG"]
+    X = df[dummy_cols + covariates].astype(float)
+    y = df["y_hyperlipid"].astype(int)
+    Xc = sm.add_constant(X)
+    logit = sm.Logit(y, Xc).fit(disp=False)
+    # Restriction matrix: rows = dummies to test, cols = all params (incl. const)
+    param_names = list(Xc.columns)
+    R = np.zeros((len(dummy_cols), len(param_names)))
+    for i, name in enumerate(dummy_cols):
+        R[i, param_names.index(name)] = 1.0
+    wald = logit.wald_test(R, use_f=False, scalar=True)
+    out = {
+        "statistic": float(wald.statistic),
+        "p_value": float(wald.pvalue),
+        "df": int(R.shape[0]),
+        "dummies_tested": dummy_cols,
+        "null_hypothesis": "all 8 non-reference constitution dummies jointly zero",
+    }
+    (tables_dir / "q1c_joint_wald.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return out
+
+
+def multinomial_by_constitution(df: pd.DataFrame, tables_dir: Path, fig_dir: Path) -> pd.DataFrame:
+    """批 3 · 第二半：**多项 Logistic**，y_type ∈ {0=阴性, 1=高 TC, 2=高 TG, 3=混合}，
+    8 体质哑变量（ref=平和质）+ 协变量（年龄、性别、烟、酒、BMI）；**不含 TC/TG**
+    以免把目标构造一路抵消掉。
+
+    每个 (体质, 分型) 给出 OR + 95% CI + p_value，BH-FDR 校正。
+    """
+    dummy_cols = [f"dummy_{name}" for name in CONSTITUTION_SHORT if name != "s_pinghe"]
+    covariates = ["age_group", "gender", "smoking", "drinking", "BMI"]
+    X = df[dummy_cols + covariates].astype(float)
+    y = df["y_type"].astype(int)
+    Xc = sm.add_constant(X)
+    mn = sm.MNLogit(y, Xc).fit(disp=False, method="bfgs", maxiter=400)
+
+    cn_map = {"s_pinghe": "平和质", "s_qixu": "气虚质", "s_yangxu": "阳虚质",
+              "s_yinxu": "阴虚质", "s_tanshi": "痰湿质", "s_shire": "湿热质",
+              "s_xueyu": "血瘀质", "s_qiyu": "气郁质", "s_teping": "特禀质"}
+    ytype_label = {1: "高TC", 2: "高TG", 3: "混合"}
+
+    # mn.params: shape (n_features, n_classes-1)；列对应 y_type = 1, 2, 3 vs 0
+    params = mn.params
+    pvalues = mn.pvalues
+    conf = mn.conf_int()
+    # conf from statsmodels MNLogit has MultiIndex rows (class, feature)
+    rows = []
+    for class_idx in range(params.shape[1]):
+        cls = sorted(df["y_type"].unique())[class_idx + 1]  # skip baseline 0
+        for feat in dummy_cols:
+            beta = params.iloc[:, class_idx].loc[feat]
+            p = pvalues.iloc[:, class_idx].loc[feat]
+            try:
+                ci = conf.loc[(cls, feat)]
+            except KeyError:
+                ci = conf.xs(feat, level=1).iloc[class_idx]
+            lo, hi = float(ci.iloc[0]), float(ci.iloc[1])
+            rows.append({
+                "y_type": cls,
+                "y_type_label": ytype_label[cls],
+                "constitution": cn_map[feat.replace("dummy_", "")],
+                "feature": feat,
+                "beta": float(beta),
+                "p_value": float(p),
+                "OR": float(np.exp(beta)),
+                "OR_low": float(np.exp(lo)),
+                "OR_high": float(np.exp(hi)),
+            })
+    out = pd.DataFrame(rows)
+    _, q, *_ = multipletests(out["p_value"].values, method="fdr_bh")
+    out["p_fdr_bh"] = q
+    out["sig_q05"] = out["p_fdr_bh"] < 0.05
+    out = out.sort_values(["y_type", "OR"], ascending=[True, True])
+    out.to_csv(tables_dir / "q1c_multinomial_or.csv", index=False, encoding="utf-8-sig")
+
+    # forest plot: 3 subplots (class 1/2/3), horizontal OR per constitution
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.5), sharey=True)
+    for ax, (cls, lbl) in zip(axes, ytype_label.items()):
+        sub = out[out["y_type"] == cls].copy().sort_values("OR")
+        for i, row in enumerate(sub.itertuples()):
+            color = "#e45756" if row.sig_q05 else "#bab0ac"
+            ax.errorbar(row.OR, i,
+                        xerr=[[max(0, row.OR - row.OR_low)],
+                              [max(0, row.OR_high - row.OR)]],
+                        fmt="o", color=color, capsize=3)
+        ax.set_yticks(range(len(sub)))
+        ax.set_yticklabels(sub["constitution"])
+        ax.axvline(1, color="k", lw=0.8, ls="--")
+        ax.set_xscale("log")
+        ax.set_xlabel("OR (95% CI, log scale)")
+        ax.set_title(f"y_type={cls} ({lbl}) vs 阴性")
+    fig.suptitle("批 3 — 多项分型 × 9 体质 OR 森林图（红色 BH-FDR q<0.05）")
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q1c_multinomial_or_forest.png", dpi=150)
+    plt.close(fig)
+    return out
 
 
 def constitution_continuous_model(df: pd.DataFrame, tables_dir: Path, fig_dir: Path) -> pd.DataFrame:
@@ -441,6 +625,15 @@ def main() -> None:
     sub_sp = subset_spearman_tanshi(df, tables_dir)
     logger.info("1A+ within-痰湿 Spearman top-3:\n%s", sub_sp.head(3).to_string(index=False))
 
+    # 批 2 — 痰湿 vs 非痰湿 画像差异
+    profile_df = profile_tanshi_cohort(df, tables_dir, fig_dir)
+    sig_n = int(profile_df["sig_welch_q05"].sum())
+    logger.info("批2 痰湿画像：%d / %d 特征 BH-FDR q<0.05。top-5 |Cliff's δ|:\n%s",
+                sig_n, len(profile_df),
+                profile_df.head(5)[["feature", "mean_tanshi", "mean_other",
+                                     "cliffs_delta", "cohens_d", "welch_q_bh"]]
+                .to_string(index=False))
+
     logger.info("Running 1B …")
     res_b = screen_hyperlipid_risk(df, tables_dir, fig_dir, seed)
     logger.info("1B Pseudo R²=%.3f; selected=%s",
@@ -459,6 +652,19 @@ def main() -> None:
     logger.info("Running 1C …")
     res_c = constitution_contribution(df, tables_dir, fig_dir, seed)
     logger.info("1C chi2=%.2f, p=%.4g", res_c["chi2"], res_c["p_chi"])
+    # 批 3 — 联合 Wald + 多项分型
+    wald_res = joint_wald_constitution(df, tables_dir)
+    logger.info("批3 联合 Wald（8 哑变量）: χ²=%.3f, df=%d, p=%.4g",
+                wald_res["statistic"], wald_res["df"], wald_res["p_value"])
+    mn_df = multinomial_by_constitution(df, tables_dir, fig_dir)
+    sig_rows = mn_df[mn_df["sig_q05"]]
+    logger.info("批3 多项 Logistic：%d / %d (体质×分型) 显著 (q<0.05)。"
+                "OR 跨度最大 top-5:\n%s",
+                len(sig_rows), len(mn_df),
+                mn_df.reindex(mn_df["OR"].sub(1).abs().sort_values(ascending=False).index)
+                [["y_type_label", "constitution", "OR", "OR_low", "OR_high",
+                  "p_value", "p_fdr_bh"]].head(5).to_string(index=False))
+
     logger.info("Running 1C+ 连续积分 + 交互项 + BH-FDR …")
     cont_df = constitution_continuous_model(df, tables_dir, fig_dir)
     sig = cont_df[cont_df["p_fdr_bh"].notna() & (cont_df["p_fdr_bh"] < 0.05)]
