@@ -70,19 +70,29 @@ def _zscore(df: pd.DataFrame, cols: list[str]) -> tuple[pd.DataFrame, StandardSc
 # ---------- Supplementary checks (审稿意见改进) ----------
 
 def rf_importance_for_tanshi(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, seed: int) -> pd.DataFrame:
-    """Non-linear sanity check: can a RandomForest predict s_tanshi from blood/activity?"""
+    """Non-linear sanity check: can a RandomForest predict s_tanshi from blood/activity?
+
+    Reports **真 OOB R²** via `oob_score=True` + `rf.oob_score_`，并同时记录
+    in-sample R² 作为过拟合参照。审稿修复：之前误把 `rf.score(X,y)` 标为 OOB。
+    """
     features = CANDIDATE_FEATURES.copy()
     X = df[features].values
     y = df["s_tanshi"].values
-    rf = RandomForestRegressor(n_estimators=300, min_samples_leaf=10, random_state=seed, n_jobs=-1)
+    rf = RandomForestRegressor(
+        n_estimators=300, min_samples_leaf=10, random_state=seed,
+        n_jobs=-1, oob_score=True,
+    )
     rf.fit(X, y)
+    oob_r2 = float(rf.oob_score_)
+    train_r2 = float(rf.score(X, y))
     pi = permutation_importance(rf, X, y, n_repeats=20, random_state=seed, n_jobs=-1)
     out = pd.DataFrame({
         "feature": features,
         "impurity_importance": rf.feature_importances_,
         "permutation_importance_mean": pi.importances_mean,
         "permutation_importance_std": pi.importances_std,
-        "rf_oob_r2": [rf.score(X, y)] * len(features),  # in-sample (not OOB) for simplicity
+        "rf_oob_r2": [oob_r2] * len(features),
+        "rf_train_r2": [train_r2] * len(features),
     }).sort_values("permutation_importance_mean", ascending=False)
     out.to_csv(tables_dir / "q1a_rf_importance.csv", index=False, encoding="utf-8-sig")
     fig, ax = plt.subplots(figsize=(7, 4.5))
@@ -90,7 +100,7 @@ def rf_importance_for_tanshi(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, 
     ax.barh(plot_df["feature"], plot_df["permutation_importance_mean"],
             xerr=plot_df["permutation_importance_std"], color="#4c78a8")
     ax.axvline(0, color="k", lw=0.8)
-    ax.set_title(f"1A 补充 — 随机森林 permutation importance（in-sample R²={rf.score(X,y):.3f}）")
+    ax.set_title(f"1A 补充 — 随机森林 permutation importance（OOB R²={oob_r2:.3f}，训练集 R²={train_r2:.3f}）")
     ax.set_xlabel("permutation importance (ΔR²)")
     fig.tight_layout()
     fig.savefig(fig_dir / "q1a_rf_importance.png", dpi=150)

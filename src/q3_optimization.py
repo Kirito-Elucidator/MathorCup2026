@@ -75,9 +75,16 @@ def act_allowed_k(act: float) -> set[int]:
     return {1, 2, 3}
 
 
+#: 现实性约束：每周最多 7 天、每天至多 1 次训练，故 f ≤ 7。
+#: 审稿修复：之前用 f∈{1..10} 导致最优方案出现"每周 10 次"，对中老年低活动
+#: 人群脱离实际。题目 `freq_range=[1,10]` 作为**可行上界**，我们在模型中
+#: 取更保守的 7（每日至多一次）作为实际约束。
+FREQ_MAX = 7
+
+
 def feasible_actions(age_group: int, act_score: float) -> list[tuple[int, int]]:
     ks = age_allowed_k(age_group) & act_allowed_k(act_score)
-    return [(k, f) for k in sorted(ks) for f in range(1, 11)]
+    return [(k, f) for k in sorted(ks) for f in range(1, FREQ_MAX + 1)]
 
 
 def simulate(
