@@ -1,0 +1,25 @@
+{
+  "statistic": 3.156615396092512,
+  "p_value": 0.9241478513996667,
+  "df": 8,
+  "dummies_tested": [
+    "dummy_s_qixu",
+    "dummy_s_yangxu",
+    "dummy_s_yinxu",
+    "dummy_s_tanshi",
+    "dummy_s_shire",
+    "dummy_s_xueyu",
+    "dummy_s_qiyu",
+    "dummy_s_teping"
+  ],
+  "covariates": [
+    "age_group",
+    "gender",
+    "smoking",
+    "drinking",
+    "BMI",
+    "TC",
+    "TG"
+  ],
+  "null_hypothesis": "all 8 non-reference constitution dummies jointly zero"
+}

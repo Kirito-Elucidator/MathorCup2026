@@ -27,18 +27,19 @@ from sklearn.preprocessing import StandardScaler
 from statsmodels.stats.multitest import multipletests
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 
-from .preprocess import (
-    ACTIVITY_FEATURES,
-    BASE_COVARIATES,
-    BLOOD_FEATURES,
-    CONSTITUTION_SHORT,
-    build_clean_dataset,
-)
+from .preprocess import ACTIVITY_FEATURES, BASE_COVARIATES, BLOOD_FEATURES, CONSTITUTION_SHORT, build_clean_dataset
 from .utils import ROOT, ensure_dir, load_config, setup_logger, setup_matplotlib_zh
 
 
-# Candidate feature set used in 1A / 1B (题目要求: 血常规 + 活动量表)
-CANDIDATE_FEATURES = BLOOD_FEATURES + ["ADL_total", "IADL_total", "ACT_total"]
+# Q1 主口径：活动量表只保留总分，避免 ACT=ADL+IADL 的机械共线性污染解释。
+PRIMARY_CANDIDATE_FEATURES = BLOOD_FEATURES + ["ACT_total"]
+SUPPLEMENTARY_ACTIVITY_FEATURES = ["ADL_total", "IADL_total"]
+FULL_CANDIDATE_FEATURES = BLOOD_FEATURES + ACTIVITY_FEATURES
+LIPID_DEFINITION_FEATURES = ["TC", "TG", "LDL_C", "HDL_C"]
+WARNING_SENSITIVITY_FEATURES = [
+    feature for feature in PRIMARY_CANDIDATE_FEATURES if feature not in LIPID_DEFINITION_FEATURES
+]
+COEF_ZERO_TOL = 1e-8
 
 
 # ---------- helpers ----------
@@ -67,6 +68,53 @@ def _zscore(df: pd.DataFrame, cols: list[str]) -> tuple[pd.DataFrame, StandardSc
     return pd.DataFrame(Z, columns=cols, index=df.index), scaler
 
 
+def fit_standardized_logit_table(
+    df: pd.DataFrame,
+    features: list[str],
+    target: str,
+    output_path: Path | None = None,
+) -> tuple[sm.Logit, pd.DataFrame]:
+    y = df[target].astype(int)
+    Z, _ = _zscore(df, features)
+    Xc = sm.add_constant(Z)
+    model = sm.Logit(y, Xc).fit(disp=False, method="bfgs", maxiter=300)
+    conf = np.exp(model.conf_int())
+    out = pd.DataFrame({
+        "feature": ["const"] + features,
+        "beta": model.params.values,
+        "p_value": model.pvalues.values,
+        "OR": np.exp(model.params.values),
+        "OR_low": conf[0].values,
+        "OR_high": conf[1].values,
+    })
+    if output_path is not None:
+        out.to_csv(output_path, index=False, encoding="utf-8-sig")
+    return model, out
+
+
+def plot_or_forest(
+    plot_df: pd.DataFrame,
+    label_col: str,
+    fig_path: Path,
+    title: str,
+    xlabel: str,
+) -> None:
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for i, row in enumerate(plot_df.itertuples()):
+        color = "#e45756" if row.p_value < 0.05 else "#bab0ac"
+        ax.errorbar(row.OR, i,
+                    xerr=[[max(0, row.OR - row.OR_low)], [max(0, row.OR_high - row.OR)]],
+                    fmt="o", color=color, capsize=3)
+    ax.set_yticks(range(len(plot_df)))
+    ax.set_yticklabels(plot_df[label_col])
+    ax.axvline(1, color="k", lw=0.8, ls="--")
+    ax.set_xlabel(xlabel)
+    ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(fig_path, dpi=150)
+    plt.close(fig)
+
+
 # ---------- Supplementary checks (审稿意见改进) ----------
 
 def rf_importance_for_tanshi(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, seed: int) -> pd.DataFrame:
@@ -75,7 +123,7 @@ def rf_importance_for_tanshi(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, 
     Reports **真 OOB R²** via `oob_score=True` + `rf.oob_score_`，并同时记录
     in-sample R² 作为过拟合参照。审稿修复：之前误把 `rf.score(X,y)` 标为 OOB。
     """
-    features = CANDIDATE_FEATURES.copy()
+    features = PRIMARY_CANDIDATE_FEATURES.copy()
     X = df[features].values
     y = df["s_tanshi"].values
     rf = RandomForestRegressor(
@@ -112,7 +160,7 @@ def subset_spearman_tanshi(df: pd.DataFrame, tables_dir: Path) -> pd.DataFrame:
     """Within-subset (痰湿体质 only) Spearman — stricter test for signal."""
     sub = df[df["constitution_label"] == 5].copy()
     rows = []
-    for f in CANDIDATE_FEATURES:
+    for f in FULL_CANDIDATE_FEATURES:
         r, p = stats.spearmanr(sub[f], sub["s_tanshi"])
         rows.append({"feature": f, "rho_within_tanshi": r, "p_within_tanshi": p, "n": len(sub)})
     out = pd.DataFrame(rows).sort_values("rho_within_tanshi", key=np.abs, ascending=False)
@@ -144,8 +192,8 @@ def profile_tanshi_cohort(df: pd.DataFrame, tables_dir: Path, fig_dir: Path) -> 
     人群在临床指标上与非痰湿人群**整体上**是否不同"，是一个比"预测连续积分"
     更宽松、也更贴近临床描述的问法。
     """
-    features = CANDIDATE_FEATURES + ["BMI", "age_group"]
-    # BMI 已经在 CANDIDATE_FEATURES 里（blood features）—— 避免重复
+    features = FULL_CANDIDATE_FEATURES + ["BMI", "age_group"]
+    # BMI 已经在 FULL_CANDIDATE_FEATURES 里（blood features）—— 避免重复
     features = list(dict.fromkeys(features))
     tanshi_mask = df["constitution_label"] == 5
     rows = []
@@ -197,6 +245,72 @@ def profile_tanshi_cohort(df: pd.DataFrame, tables_dir: Path, fig_dir: Path) -> 
     return out
 
 
+def summarize_tanshi_auxiliary_indicators(
+    corr: pd.DataFrame,
+    lasso_df: pd.DataFrame,
+    ols_df: pd.DataFrame,
+    rf_imp: pd.DataFrame,
+    within_df: pd.DataFrame,
+    profile_df: pd.DataFrame,
+    tables_dir: Path,
+) -> pd.DataFrame:
+    """Build a deterministic auxiliary-indicator ranking for the paper write-up.
+
+    This does not claim statistical significance. It provides a transparent
+    ordering of which blood/activity variables carry relatively more
+    information for observing痰湿严重度 when no stable proxy survives the
+    strict screening chain.
+    """
+    features = PRIMARY_CANDIDATE_FEATURES.copy()
+    ols_use = ols_df[ols_df["feature"].isin(features)].copy()
+    within_use = within_df[within_df["feature"].isin(features)].copy()
+    profile_use = profile_df[profile_df["feature"].isin(features)].copy()
+
+    out = corr[corr["feature"].isin(features)][["feature", "rho", "abs_rho", "p_value"]].rename(
+        columns={"p_value": "spearman_p"}
+    )
+    out = out.merge(lasso_df[["feature", "lasso_coef", "lasso_abs"]], on="feature", how="left")
+    out = out.merge(
+        ols_use[["feature", "beta", "p_value"]].rename(columns={"beta": "ols_beta_std", "p_value": "ols_p"}),
+        on="feature",
+        how="left",
+    )
+    out = out.merge(
+        rf_imp[["feature", "permutation_importance_mean", "permutation_importance_std"]],
+        on="feature",
+        how="left",
+    )
+    out = out.merge(
+        within_use[["feature", "rho_within_tanshi", "p_within_tanshi"]],
+        on="feature",
+        how="left",
+    )
+    out = out.merge(
+        profile_use[["feature", "cliffs_delta", "welch_q_bh", "mean_tanshi", "mean_other"]],
+        on="feature",
+        how="left",
+    )
+    out["abs_ols_beta_std"] = out["ols_beta_std"].abs()
+    out["abs_rho_within_tanshi"] = out["rho_within_tanshi"].abs()
+    out["abs_cliffs_delta"] = out["cliffs_delta"].abs()
+
+    rank_cols = [
+        "abs_rho",
+        "lasso_abs",
+        "abs_ols_beta_std",
+        "permutation_importance_mean",
+        "abs_rho_within_tanshi",
+        "abs_cliffs_delta",
+    ]
+    for col in rank_cols:
+        out[f"{col}_rank"] = out[col].rank(ascending=False, method="average")
+    out["composite_rank_mean"] = out[[f"{col}_rank" for col in rank_cols]].mean(axis=1)
+    out["auxiliary_indicator"] = out["composite_rank_mean"].rank(method="first") <= 4
+    out = out.sort_values(["auxiliary_indicator", "composite_rank_mean"], ascending=[False, True])
+    out.to_csv(tables_dir / "q1a_auxiliary_indicators.csv", index=False, encoding="utf-8-sig")
+    return out
+
+
 def logit_cv_auc(X: pd.DataFrame, y: pd.Series, seed: int, k: int = 5) -> dict:
     """Out-of-sample CV AUC + Brier for the Q1B statsmodels-style logistic on full candidate set."""
     features = list(X.columns)
@@ -220,19 +334,18 @@ def logit_cv_auc(X: pd.DataFrame, y: pd.Series, seed: int, k: int = 5) -> dict:
             "folds": k}
 
 
-def joint_wald_constitution(df: pd.DataFrame, tables_dir: Path) -> dict:
-    """批 3 · 第一半：对二分类 y_hyperlipid Logistic 中 8 个体质哑变量做
-    **整体 Wald 检验**（H0: 8 个非参考哑变量系数联合为 0）。
-
-    单个哑变量 p 值都 > 0.1 不等于"体质整体无效"；联合检验对分散信号更敏感。
-    """
+def joint_wald_constitution(
+    df: pd.DataFrame,
+    tables_dir: Path,
+    covariates: list[str],
+    output_name: str,
+) -> dict:
+    """对二分类 y_hyperlipid Logistic 中 8 个体质哑变量做整体 Wald 检验。"""
     dummy_cols = [f"dummy_{name}" for name in CONSTITUTION_SHORT if name != "s_pinghe"]
-    covariates = ["age_group", "gender", "smoking", "drinking", "BMI", "TC", "TG"]
     X = df[dummy_cols + covariates].astype(float)
     y = df["y_hyperlipid"].astype(int)
     Xc = sm.add_constant(X)
-    logit = sm.Logit(y, Xc).fit(disp=False)
-    # Restriction matrix: rows = dummies to test, cols = all params (incl. const)
+    logit = sm.Logit(y, Xc).fit(disp=False, method="bfgs", maxiter=300)
     param_names = list(Xc.columns)
     R = np.zeros((len(dummy_cols), len(param_names)))
     for i, name in enumerate(dummy_cols):
@@ -243,12 +356,61 @@ def joint_wald_constitution(df: pd.DataFrame, tables_dir: Path) -> dict:
         "p_value": float(wald.pvalue),
         "df": int(R.shape[0]),
         "dummies_tested": dummy_cols,
+        "covariates": covariates,
         "null_hypothesis": "all 8 non-reference constitution dummies jointly zero",
     }
-    (tables_dir / "q1c_joint_wald.json").write_text(
-        json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    (tables_dir / output_name).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     return out
+
+
+def fit_constitution_dummy_model(
+    df: pd.DataFrame,
+    tables_dir: Path,
+    fig_dir: Path,
+    covariates: list[str],
+    output_name: str,
+    fig_name: str,
+    title: str,
+) -> pd.DataFrame:
+    dummy_cols = [f"dummy_{name}" for name in CONSTITUTION_SHORT if name != "s_pinghe"]
+    cn_map = {
+        "s_pinghe": "平和质",
+        "s_qixu": "气虚质",
+        "s_yangxu": "阳虚质",
+        "s_yinxu": "阴虚质",
+        "s_tanshi": "痰湿质",
+        "s_shire": "湿热质",
+        "s_xueyu": "血瘀质",
+        "s_qiyu": "气郁质",
+        "s_teping": "特禀质",
+    }
+    X = df[dummy_cols + covariates].astype(float)
+    y = df["y_hyperlipid"].astype(int)
+    Xc = sm.add_constant(X)
+    logit = sm.Logit(y, Xc).fit(disp=False, method="bfgs", maxiter=300)
+    conf = np.exp(logit.conf_int())
+    or_df = pd.DataFrame({
+        "feature": logit.params.index,
+        "beta": logit.params.values,
+        "p_value": logit.pvalues.values,
+        "OR": np.exp(logit.params.values),
+        "OR_low": conf[0].values,
+        "OR_high": conf[1].values,
+        "model_covariates": [",".join(covariates)] * len(logit.params.index),
+    })
+    or_df.to_csv(tables_dir / output_name, index=False, encoding="utf-8-sig")
+
+    c_df = or_df[or_df["feature"].str.startswith("dummy_")].copy()
+    c_df["constitution"] = c_df["feature"].str.replace("dummy_", "", regex=False).map(cn_map)
+    c_df = c_df.sort_values("OR")
+    plot_or_forest(
+        c_df,
+        label_col="constitution",
+        fig_path=fig_dir / fig_name,
+        title=title,
+        xlabel="OR (95% CI) — 以平和质为参考",
+    )
+    return or_df
 
 
 def multinomial_by_constitution(df: pd.DataFrame, tables_dir: Path, fig_dir: Path) -> pd.DataFrame:
@@ -259,7 +421,7 @@ def multinomial_by_constitution(df: pd.DataFrame, tables_dir: Path, fig_dir: Pat
     每个 (体质, 分型) 给出 OR + 95% CI + p_value，BH-FDR 校正。
     """
     dummy_cols = [f"dummy_{name}" for name in CONSTITUTION_SHORT if name != "s_pinghe"]
-    covariates = ["age_group", "gender", "smoking", "drinking", "BMI"]
+    covariates = ["age_group", "gender", "smoking", "drinking", "BMI", "ACT_total"]
     X = df[dummy_cols + covariates].astype(float)
     y = df["y_type"].astype(int)
     Xc = sm.add_constant(X)
@@ -327,17 +489,36 @@ def multinomial_by_constitution(df: pd.DataFrame, tables_dir: Path, fig_dir: Pat
     return out
 
 
-def constitution_continuous_model(df: pd.DataFrame, tables_dir: Path, fig_dir: Path) -> pd.DataFrame:
-    """1C extension: use 9 continuous constitution scores + interactions + BH-FDR."""
-    score_cols = CONSTITUTION_SHORT.copy()  # all 9
-    covars = ["age_group", "gender", "smoking", "drinking", "BMI", "TC", "TG"]
-    # Standardise the 9 scores so their coefficients are comparable
-    Z = df[score_cols].copy()
-    Z = pd.DataFrame(StandardScaler().fit_transform(Z.values), columns=score_cols, index=df.index)
-    X = pd.concat([Z, df[covars].astype(float)], axis=1)
-    # Two interactions recommended by reviewer
-    X["int_tanshi_TG"] = Z["s_tanshi"].values * df["TG"].values
-    X["int_tanshi_BMI"] = Z["s_tanshi"].values * df["BMI"].values
+def constitution_continuous_model(
+    df: pd.DataFrame,
+    tables_dir: Path,
+    fig_dir: Path,
+    covariates: list[str],
+    output_name: str,
+    fig_name: str,
+    title: str,
+    interactions: list[tuple[str, str]] | None = None,
+) -> pd.DataFrame:
+    """Use 9 continuous constitution scores with optional interactions + BH-FDR."""
+    score_cols = CONSTITUTION_SHORT.copy()
+    cn_map = {
+        "s_pinghe": "平和质",
+        "s_qixu": "气虚质",
+        "s_yangxu": "阳虚质",
+        "s_yinxu": "阴虚质",
+        "s_tanshi": "痰湿质",
+        "s_shire": "湿热质",
+        "s_xueyu": "血瘀质",
+        "s_qiyu": "气郁质",
+        "s_teping": "特禀质",
+    }
+    Z = pd.DataFrame(StandardScaler().fit_transform(df[score_cols].values), columns=score_cols, index=df.index)
+    X = pd.concat([Z, df[covariates].astype(float)], axis=1)
+    interaction_names: list[str] = []
+    for left, right in interactions or []:
+        name = f"int_{left}_{right}"
+        X[name] = Z[left].values * df[right].values
+        interaction_names.append(name)
     y = df["y_hyperlipid"].astype(int)
     Xc = sm.add_constant(X)
     model = sm.Logit(y, Xc).fit(disp=False, method="bfgs", maxiter=300)
@@ -349,18 +530,15 @@ def constitution_continuous_model(df: pd.DataFrame, tables_dir: Path, fig_dir: P
         "OR": np.exp(model.params.values),
         "OR_low": conf[0].values,
         "OR_high": conf[1].values,
+        "model_covariates": [",".join(covariates)] * len(model.params.index),
+        "interactions": [",".join(interaction_names)] * len(model.params.index),
     })
-    # BH-FDR correction on the 9 constitution score p-values only
     mask = out["feature"].isin(score_cols)
     _, q, *_ = multipletests(out.loc[mask, "p_value"].values, method="fdr_bh")
     out["p_fdr_bh"] = np.nan
     out.loc[mask, "p_fdr_bh"] = q
-    out.to_csv(tables_dir / "q1c_continuous_logit.csv", index=False, encoding="utf-8-sig")
+    out.to_csv(tables_dir / output_name, index=False, encoding="utf-8-sig")
 
-    # Forest plot of the 9 continuous scores
-    cn_map = {"s_pinghe": "平和质", "s_qixu": "气虚质", "s_yangxu": "阳虚质",
-              "s_yinxu": "阴虚质", "s_tanshi": "痰湿质", "s_shire": "湿热质",
-              "s_xueyu": "血瘀质", "s_qiyu": "气郁质", "s_teping": "特禀质"}
     c_df = out[out["feature"].isin(score_cols)].copy()
     c_df["name"] = c_df["feature"].map(cn_map)
     c_df = c_df.sort_values("OR")
@@ -375,9 +553,9 @@ def constitution_continuous_model(df: pd.DataFrame, tables_dir: Path, fig_dir: P
     ax.set_yticklabels(c_df["name"])
     ax.axvline(1, color="k", lw=0.8, ls="--")
     ax.set_xlabel("OR per 1σ 分数增加 (已控制协变量)")
-    ax.set_title("1C 补充 — 9 体质连续积分 OR（红色 BH-FDR p<0.05）")
+    ax.set_title(title)
     fig.tight_layout()
-    fig.savefig(fig_dir / "q1c_continuous_or.png", dpi=150)
+    fig.savefig(fig_dir / fig_name, dpi=150)
     plt.close(fig)
     return out
 
@@ -386,8 +564,8 @@ def constitution_continuous_model(df: pd.DataFrame, tables_dir: Path, fig_dir: P
 
 def screen_tanshi_severity(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, seed: int) -> dict:
     target = "s_tanshi"
-    # 候选特征：血常规 + ADL + IADL + ACT（ACT=ADL+IADL，保留做互相印证，用 VIF 提示共线）
-    features = CANDIDATE_FEATURES.copy()
+    # 主口径：血常规 + 活动总分 ACT，避免把 ADL/IADL/ACT 机械恒等式直接带入主模型。
+    features = PRIMARY_CANDIDATE_FEATURES.copy()
 
     corr = spearman_table(df, features, target)
     corr.to_csv(tables_dir / "q1a_spearman_tanshi.csv", index=False, encoding="utf-8-sig")
@@ -404,7 +582,7 @@ def screen_tanshi_severity(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, se
         "feature": features,
         "lasso_coef": lasso.coef_,
         "lasso_abs": np.abs(lasso.coef_),
-        "selected": lasso.coef_ != 0,
+        "selected": np.abs(lasso.coef_) > COEF_ZERO_TOL,
     }).sort_values("lasso_abs", ascending=False)
     lasso_df.to_csv(tables_dir / "q1a_lasso.csv", index=False, encoding="utf-8-sig")
 
@@ -421,7 +599,7 @@ def screen_tanshi_severity(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, se
     })
     ols_df.to_csv(tables_dir / "q1a_ols.csv", index=False, encoding="utf-8-sig")
 
-    # Final key indicator list: union of (Spearman p<0.05 AND |rho|>=0.2) with LASSO nonzero AND OLS p<0.05
+    # Final key indicator list
     spearman_hit = set(corr.loc[(corr["p_value"] < 0.05) & (corr["abs_rho"] >= 0.15), "feature"])
     lasso_hit = set(lasso_df.loc[lasso_df["selected"], "feature"])
     ols_hit = set(ols_df.loc[ols_df["p_value"] < 0.05, "feature"]) - {"const"}
@@ -466,12 +644,11 @@ def screen_tanshi_severity(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, se
 
 def screen_hyperlipid_risk(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, seed: int) -> dict:
     target = "y_hyperlipid"
-    features = CANDIDATE_FEATURES.copy()
+    features = PRIMARY_CANDIDATE_FEATURES.copy()
 
     corr = spearman_table(df, features, target)
     corr.to_csv(tables_dir / "q1b_spearman_hyperlipid.csv", index=False, encoding="utf-8-sig")
 
-    X = df[features].copy()
     y = df[target].astype(int)
 
     Z, _ = _zscore(df, features)
@@ -484,24 +661,17 @@ def screen_hyperlipid_risk(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, se
         "feature": features,
         "l1_logit_coef": l1_logit.coef_[0],
         "l1_logit_abs": np.abs(l1_logit.coef_[0]),
-        "selected": l1_logit.coef_[0] != 0,
+        "selected": np.abs(l1_logit.coef_[0]) > COEF_ZERO_TOL,
     }).sort_values("l1_logit_abs", ascending=False)
     l1_df.to_csv(tables_dir / "q1b_l1_logit.csv", index=False, encoding="utf-8-sig")
 
     # statsmodels logit with covariates for p-values & OR
-    Xc = sm.add_constant(Z)
-    logit_model = sm.Logit(y, Xc).fit(disp=False)
-    odds_ratio = np.exp(logit_model.params)
-    conf = np.exp(logit_model.conf_int())
-    sm_df = pd.DataFrame({
-        "feature": ["const"] + features,
-        "beta": logit_model.params.values,
-        "p_value": logit_model.pvalues.values,
-        "OR": odds_ratio.values,
-        "OR_low": conf[0].values,
-        "OR_high": conf[1].values,
-    })
-    sm_df.to_csv(tables_dir / "q1b_logit.csv", index=False, encoding="utf-8-sig")
+    logit_model, sm_df = fit_standardized_logit_table(
+        df,
+        features,
+        target,
+        output_path=tables_dir / "q1b_logit.csv",
+    )
 
     # Key features
     spearman_hit = set(corr.loc[(corr["p_value"] < 0.05) & (corr["abs_rho"] >= 0.1), "feature"])
@@ -524,25 +694,84 @@ def screen_hyperlipid_risk(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, se
     key = key.sort_values("hit_count", ascending=False)
     key.to_csv(tables_dir / "q1b_key_features.csv", index=False, encoding="utf-8-sig")
 
-    # OR forest plot
     plot_df = sm_df[sm_df["feature"] != "const"].copy().sort_values("OR")
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for i, row in enumerate(plot_df.itertuples()):
-        color = "#e45756" if row.p_value < 0.05 else "#bab0ac"
-        ax.errorbar(row.OR, i,
-                    xerr=[[row.OR - row.OR_low], [row.OR_high - row.OR]],
-                    fmt="o", color=color, capsize=3)
-    ax.set_yticks(range(len(plot_df)))
-    ax.set_yticklabels(plot_df["feature"])
-    ax.axvline(1, color="k", lw=0.8, ls="--")
-    ax.set_xlabel("OR (95% CI)")
-    ax.set_title("1B — 特征 → 高血脂 OR 森林图（标准化；红色 p<0.05）")
-    fig.tight_layout()
-    fig.savefig(fig_dir / "q1b_or_forest.png", dpi=150)
-    plt.close(fig)
+    plot_or_forest(
+        plot_df,
+        label_col="feature",
+        fig_path=fig_dir / "q1b_or_forest.png",
+        title="1B — 特征 → 高血脂 OR 森林图（标准化；红色 p<0.05）",
+        xlabel="OR (95% CI)",
+    )
 
     return {"corr": corr, "l1": l1_df, "logit": sm_df, "key": key,
             "pseudo_r2": float(logit_model.prsquared)}
+
+
+def screen_hyperlipid_warning_sensitivity(df: pd.DataFrame, tables_dir: Path, fig_dir: Path, seed: int) -> dict:
+    """Sensitivity check: remove the lipid-definition variables and test residual warning ability."""
+    target = "y_hyperlipid"
+    features = WARNING_SENSITIVITY_FEATURES.copy()
+    corr = spearman_table(df, features, target)
+    corr.to_csv(tables_dir / "q1b_warning_sensitivity_spearman.csv", index=False, encoding="utf-8-sig")
+    model, coef_df = fit_standardized_logit_table(
+        df,
+        features,
+        target,
+        output_path=tables_dir / "q1b_warning_sensitivity.csv",
+    )
+    metrics = logit_cv_auc(df[features].astype(float), df[target].astype(int), seed)
+    metrics["features"] = features
+    metrics["note"] = "Removed TC/TG/LDL_C/HDL_C to separate screening from definition-rule restatement."
+    (tables_dir / "q1b_warning_sensitivity_metrics.json").write_text(
+        json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    plot_df = coef_df[coef_df["feature"] != "const"].copy().sort_values("OR")
+    plot_or_forest(
+        plot_df,
+        label_col="feature",
+        fig_path=fig_dir / "q1b_warning_sensitivity_or.png",
+        title="1B 敏感性 — 剔除定义式脂质变量后的 OR",
+        xlabel="OR (95% CI)",
+    )
+    return {"corr": corr, "logit": coef_df, "metrics": metrics, "pseudo_r2": float(model.prsquared)}
+
+
+def summarize_shared_q1_features(
+    q1a_key: pd.DataFrame,
+    q1b_key: pd.DataFrame,
+    tables_dir: Path,
+) -> pd.DataFrame:
+    out = q1a_key[["feature", "hit_count", "selected_majority", "rho", "spearman_p", "lasso_coef", "ols_beta_std", "ols_p"]]
+    out = out.rename(columns={
+        "hit_count": "q1a_hit_count",
+        "selected_majority": "q1a_selected_majority",
+        "rho": "q1a_rho",
+        "spearman_p": "q1a_spearman_p",
+        "lasso_coef": "q1a_lasso_coef",
+        "ols_beta_std": "q1a_ols_beta_std",
+        "ols_p": "q1a_ols_p",
+    })
+    out = out.merge(
+        q1b_key[["feature", "hit_count", "selected_majority", "rho", "spearman_p", "l1_logit_coef", "OR", "OR_low", "OR_high", "logit_p"]],
+        on="feature",
+        how="outer",
+    ).rename(columns={
+        "hit_count": "q1b_hit_count",
+        "selected_majority": "q1b_selected_majority",
+        "rho": "q1b_rho",
+        "spearman_p": "q1b_spearman_p",
+        "l1_logit_coef": "q1b_l1_logit_coef",
+        "OR": "q1b_OR",
+        "OR_low": "q1b_OR_low",
+        "OR_high": "q1b_OR_high",
+        "logit_p": "q1b_logit_p",
+    })
+    out["q1a_selected_majority"] = out["q1a_selected_majority"].fillna(False)
+    out["q1b_selected_majority"] = out["q1b_selected_majority"].fillna(False)
+    out["shared_feature"] = out["q1a_selected_majority"] & out["q1b_selected_majority"]
+    out = out.sort_values(["shared_feature", "q1b_hit_count", "q1a_hit_count"], ascending=[False, False, False])
+    out.to_csv(tables_dir / "q1ab_shared_features.csv", index=False, encoding="utf-8-sig")
+    return out
 
 
 # ---------- 1C: 九体质贡献度 ----------
@@ -560,48 +789,38 @@ def constitution_contribution(df: pd.DataFrame, tables_dir: Path, fig_dir: Path,
     chi2, p_chi, dof, _ = stats.chi2_contingency(ct.values)
     rate.to_csv(tables_dir / "q1c_crude_rate.csv", index=False, encoding="utf-8-sig")
 
-    # logistic with dummies (ref=平和质), covariates: age, gender, smoking, drinking, BMI, TC, TG
-    dummy_cols = [f"dummy_{name}" for name in CONSTITUTION_SHORT if name != "s_pinghe"]
-    covariates = ["age_group", "gender", "smoking", "drinking", "BMI", "TC", "TG"]
-    X = df[dummy_cols + covariates].astype(float)
-    y = df["y_hyperlipid"].astype(int)
-    Xc = sm.add_constant(X)
-    logit = sm.Logit(y, Xc).fit(disp=False)
-    params = logit.params
-    conf = np.exp(logit.conf_int())
-    or_df = pd.DataFrame({
-        "feature": params.index,
-        "beta": params.values,
-        "p_value": logit.pvalues.values,
-        "OR": np.exp(params.values),
-        "OR_low": conf[0].values,
-        "OR_high": conf[1].values,
-    })
-    or_df.to_csv(tables_dir / "q1c_constitution_logit.csv", index=False, encoding="utf-8-sig")
+    primary_covariates = BASE_COVARIATES + ["BMI", "ACT_total"]
+    sensitivity_covariates = BASE_COVARIATES + ["BMI", "TC", "TG"]
+    or_primary = fit_constitution_dummy_model(
+        df,
+        tables_dir,
+        fig_dir,
+        covariates=primary_covariates,
+        output_name="q1c_adjusted_primary.csv",
+        fig_name="q1c_constitution_or.png",
+        title="1C 主口径 — 9 种体质对高血脂发病风险的 OR（不含定义式脂质变量）",
+    )
+    # Keep legacy filename mapped to the primary adjusted result.
+    or_primary.to_csv(tables_dir / "q1c_constitution_logit.csv", index=False, encoding="utf-8-sig")
+    or_sensitivity = fit_constitution_dummy_model(
+        df,
+        tables_dir,
+        fig_dir,
+        covariates=sensitivity_covariates,
+        output_name="q1c_adjusted_sensitivity.csv",
+        fig_name="q1c_constitution_or_sensitivity.png",
+        title="1C 敏感性 — 加入血脂定义变量后的体质 OR",
+    )
 
-    # forest plot for constitution dummies
-    cn_map = {"s_pinghe": "平和质", "s_qixu": "气虚质", "s_yangxu": "阳虚质",
-              "s_yinxu": "阴虚质", "s_tanshi": "痰湿质", "s_shire": "湿热质",
-              "s_xueyu": "血瘀质", "s_qiyu": "气郁质", "s_teping": "特禀质"}
-    c_df = or_df[or_df["feature"].str.startswith("dummy_")].copy()
-    c_df["constitution"] = c_df["feature"].str.replace("dummy_", "", regex=False).map(cn_map)
-    c_df = c_df.sort_values("OR")
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for i, row in enumerate(c_df.itertuples()):
-        color = "#e45756" if row.p_value < 0.05 else "#bab0ac"
-        ax.errorbar(row.OR, i,
-                    xerr=[[max(0, row.OR - row.OR_low)], [max(0, row.OR_high - row.OR)]],
-                    fmt="o", color=color, capsize=3)
-    ax.set_yticks(range(len(c_df)))
-    ax.set_yticklabels(c_df["constitution"])
-    ax.axvline(1, color="k", lw=0.8, ls="--")
-    ax.set_xlabel("OR (95% CI) — 以平和质为参考")
-    ax.set_title("1C — 9 种体质对高血脂发病风险的 OR（协变量已控制）")
-    fig.tight_layout()
-    fig.savefig(fig_dir / "q1c_constitution_or.png", dpi=150)
-    plt.close(fig)
-
-    return {"crude": rate, "chi2": chi2, "p_chi": p_chi, "logit_or": or_df}
+    return {
+        "crude": rate,
+        "chi2": chi2,
+        "p_chi": p_chi,
+        "primary": or_primary,
+        "sensitivity": or_sensitivity,
+        "primary_covariates": primary_covariates,
+        "sensitivity_covariates": sensitivity_covariates,
+    }
 
 
 def main() -> None:
@@ -633,14 +852,22 @@ def main() -> None:
                 profile_df.head(5)[["feature", "mean_tanshi", "mean_other",
                                      "cliffs_delta", "cohens_d", "welch_q_bh"]]
                 .to_string(index=False))
+    aux_df = summarize_tanshi_auxiliary_indicators(
+        res_a["corr"], res_a["lasso"], res_a["ols"], rf_imp, sub_sp, profile_df, tables_dir
+    )
+    logger.info("1A auxiliary indicators=%s",
+                aux_df.loc[aux_df["auxiliary_indicator"], "feature"].tolist())
 
     logger.info("Running 1B …")
     res_b = screen_hyperlipid_risk(df, tables_dir, fig_dir, seed)
     logger.info("1B Pseudo R²=%.3f; selected=%s",
                 res_b["pseudo_r2"],
                 res_b["key"].loc[res_b["key"]["selected_majority"], "feature"].tolist())
+    shared_df = summarize_shared_q1_features(res_a["key"], res_b["key"], tables_dir)
+    logger.info("Q1AB shared features=%s",
+                shared_df.loc[shared_df["shared_feature"], "feature"].tolist())
     logger.info("Running 1B+ CV AUC/Brier …")
-    cv_metrics = logit_cv_auc(df[CANDIDATE_FEATURES].astype(float),
+    cv_metrics = logit_cv_auc(df[PRIMARY_CANDIDATE_FEATURES].astype(float),
                               df["y_hyperlipid"].astype(int), seed)
     logger.info("1B+ 5-fold CV: AUC=%.3f±%.3f, Brier=%.3f±%.3f",
                 cv_metrics["cv_auc_mean"], cv_metrics["cv_auc_std"],
@@ -648,14 +875,36 @@ def main() -> None:
     (tables_dir / "q1b_cv_metrics.json").write_text(
         json.dumps(cv_metrics, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    logger.info("Running 1B sensitivity (remove lipid-definition features) …")
+    res_b_sens = screen_hyperlipid_warning_sensitivity(df, tables_dir, fig_dir, seed)
+    logger.info("1B sensitivity CV: AUC=%.3f±%.3f, Brier=%.3f±%.3f",
+                res_b_sens["metrics"]["cv_auc_mean"], res_b_sens["metrics"]["cv_auc_std"],
+                res_b_sens["metrics"]["cv_brier_mean"], res_b_sens["metrics"]["cv_brier_std"])
 
     logger.info("Running 1C …")
     res_c = constitution_contribution(df, tables_dir, fig_dir, seed)
     logger.info("1C chi2=%.2f, p=%.4g", res_c["chi2"], res_c["p_chi"])
     # 批 3 — 联合 Wald + 多项分型
-    wald_res = joint_wald_constitution(df, tables_dir)
-    logger.info("批3 联合 Wald（8 哑变量）: χ²=%.3f, df=%d, p=%.4g",
-                wald_res["statistic"], wald_res["df"], wald_res["p_value"])
+    wald_primary = joint_wald_constitution(
+        df,
+        tables_dir,
+        covariates=res_c["primary_covariates"],
+        output_name="q1c_joint_wald_primary.json",
+    )
+    # Keep the legacy filename pointing at the primary adjusted result.
+    (tables_dir / "q1c_joint_wald.json").write_text(
+        json.dumps(wald_primary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    wald_sensitivity = joint_wald_constitution(
+        df,
+        tables_dir,
+        covariates=res_c["sensitivity_covariates"],
+        output_name="q1c_joint_wald_sensitivity.json",
+    )
+    logger.info("批3 联合 Wald（主口径）: χ²=%.3f, df=%d, p=%.4g",
+                wald_primary["statistic"], wald_primary["df"], wald_primary["p_value"])
+    logger.info("批3 联合 Wald（敏感性）: χ²=%.3f, df=%d, p=%.4g",
+                wald_sensitivity["statistic"], wald_sensitivity["df"], wald_sensitivity["p_value"])
     mn_df = multinomial_by_constitution(df, tables_dir, fig_dir)
     sig_rows = mn_df[mn_df["sig_q05"]]
     logger.info("批3 多项 Logistic：%d / %d (体质×分型) 显著 (q<0.05)。"
@@ -665,13 +914,40 @@ def main() -> None:
                 [["y_type_label", "constitution", "OR", "OR_low", "OR_high",
                   "p_value", "p_fdr_bh"]].head(5).to_string(index=False))
 
-    logger.info("Running 1C+ 连续积分 + 交互项 + BH-FDR …")
-    cont_df = constitution_continuous_model(df, tables_dir, fig_dir)
-    sig = cont_df[cont_df["p_fdr_bh"].notna() & (cont_df["p_fdr_bh"] < 0.05)]
-    logger.info("1C+ BH-FDR 显著的连续体质积分 (%d):\n%s",
-                len(sig), sig[["feature", "OR", "OR_low", "OR_high", "p_fdr_bh"]].to_string(index=False))
-    interactions = cont_df[cont_df["feature"].str.startswith("int_")]
-    logger.info("1C+ 交互项：\n%s", interactions.to_string(index=False))
+    logger.info("Running 1C+ 连续积分主口径 …")
+    cont_primary = constitution_continuous_model(
+        df,
+        tables_dir,
+        fig_dir,
+        covariates=res_c["primary_covariates"],
+        output_name="q1c_continuous_primary.csv",
+        fig_name="q1c_continuous_or.png",
+        title="1C 主口径 — 9 体质连续积分 OR（不含定义式脂质变量）",
+    )
+    cont_primary.to_csv(tables_dir / "q1c_continuous_logit.csv", index=False, encoding="utf-8-sig")
+    sig_primary = cont_primary[cont_primary["p_fdr_bh"].notna() & (cont_primary["p_fdr_bh"] < 0.05)]
+    logger.info("1C+ 主口径 BH-FDR 显著的连续体质积分 (%d):\n%s",
+                len(sig_primary),
+                sig_primary[["feature", "OR", "OR_low", "OR_high", "p_fdr_bh"]].to_string(index=False))
+    logger.info("Running 1C+ 连续积分敏感性（加入脂质变量与交互） …")
+    cont_sensitivity = constitution_continuous_model(
+        df,
+        tables_dir,
+        fig_dir,
+        covariates=res_c["sensitivity_covariates"],
+        output_name="q1c_continuous_sensitivity.csv",
+        fig_name="q1c_continuous_or_sensitivity.png",
+        title="1C 敏感性 — 9 体质连续积分 OR（加入脂质变量与交互）",
+        interactions=[("s_tanshi", "TG"), ("s_tanshi", "BMI")],
+    )
+    sig_sensitivity = cont_sensitivity[
+        cont_sensitivity["p_fdr_bh"].notna() & (cont_sensitivity["p_fdr_bh"] < 0.05)
+    ]
+    logger.info("1C+ 敏感性 BH-FDR 显著的连续体质积分 (%d):\n%s",
+                len(sig_sensitivity),
+                sig_sensitivity[["feature", "OR", "OR_low", "OR_high", "p_fdr_bh"]].to_string(index=False))
+    interactions = cont_sensitivity[cont_sensitivity["feature"].str.startswith("int_")]
+    logger.info("1C+ 敏感性交互项：\n%s", interactions.to_string(index=False))
 
 
 if __name__ == "__main__":
