@@ -1,12 +1,18 @@
-"""Problem 2: low/medium/high 3-level hyperlipidemia risk warning model.
+"""Problem 2: official low/medium/high warning via a two-stage model.
 
-Two parallel routes (互相印证):
-  · Route A — Logistic regression outputs P(hyperlipid=1); thresholds τ_L, τ_H chosen via
-    Youden-index + tertile to define 3 risk levels.
-  · Route B — Shallow CART (max_depth=4) directly outputs 3 classes using the problem's
-    target pattern (low / medium / high), with interpretable rules.
+Main delivery path:
+  · Stage 1 — hard clinical rule identifies the compact "high-risk" pool.
+  · Stage 2 — early-warning Logistic (without TC/TG/LDL-C/HDL-C) splits the remaining
+    samples into "medium" and "low".
 
-Also identifies core feature combinations for 痰湿 high-risk cohort via Apriori.
+Support-only diagnostics kept for write-up:
+  · Full-feature Logistic shows what happens under threshold leakage.
+  · CART confirms the lipid-rule reparameterization.
+  · Legacy rule-based 3-level output is retained as a baseline reference.
+
+Apriori is reported in two flavors:
+  · full-feature Logistic high-probability group -> data-driven enriched combinations;
+  · stage-1 high group -> sensitivity view of the management rule cohort.
 """
 from __future__ import annotations
 
@@ -441,7 +447,7 @@ def plot_roc(y_true: np.ndarray, prob: np.ndarray, auc: float, fig_dir: Path) ->
     ax.plot([0, 1], [0, 1], "k--", lw=0.8)
     ax.set_xlabel("假阳率")
     ax.set_ylabel("真阳率")
-    ax.set_title("Q2 — ROC")
+    ax.set_title("Q2 — 完整集 Logistic ROC（支撑诊断）")
     ax.legend()
     fig.tight_layout()
     fig.savefig(fig_dir / "q2_roc.png", dpi=150)
@@ -452,7 +458,7 @@ def plot_tree_fig(tree: DecisionTreeClassifier, feat_names: list[str], fig_dir: 
     fig, ax = plt.subplots(figsize=(16, 10))
     plot_tree(tree, feature_names=feat_names, class_names=[str(c) for c in tree.classes_],
               filled=True, rounded=True, fontsize=8, ax=ax)
-    ax.set_title("Q2 — CART 三级风险决策树")
+    ax.set_title("Q2 — CART 判定式重建树（支撑诊断）")
     fig.tight_layout()
     fig.savefig(fig_dir / "q2_cart_tree.png", dpi=150)
     plt.close(fig)
@@ -464,7 +470,7 @@ def plot_level_distribution(levels: np.ndarray, fig_dir: Path) -> None:
     ax.bar(counts.index, counts.values, color=["#59a14f", "#f28e2b", "#e15759"])
     for i, v in enumerate(counts.values):
         ax.text(i, v + 3, f"{v} ({v/len(levels):.1%})", ha="center", fontsize=10)
-    ax.set_title("Q2 — 三级风险分层人数")
+    ax.set_title("Q2 — 完整集 Logistic 概率分层人数（支撑诊断）")
     ax.set_ylabel("样本数")
     fig.tight_layout()
     fig.savefig(fig_dir / "q2_level_distribution.png", dpi=150)
@@ -530,9 +536,8 @@ def main() -> None:
     plot_roc(y.values, prob, auc, fig_dir)
 
     # ---------- CART 路线：独立二分类（直接拟合 y_hyperlipid） ----------
-    # 说明：CART 提供**可读规则**（与 Logistic 互补），不再强行切 3 级——
-    # 因 max_depth=4 的二分类树叶概率极端化，分位切分会塌缩中间层。
-    # 三级分层由 Logistic（路线 A）与规则分类器（路线 C）承担。
+    # 说明：CART 只保留为支撑诊断，用于证明血脂阈值判定式几乎可被直接重建，
+    # 不再承担正式三级分层结论。
     tree, rules = fit_cart_binary(X, y, seed)
     (tables_dir / "q2_cart_rules.txt").write_text(rules, encoding="utf-8")
     plot_tree_fig(tree, feat_cols, fig_dir)
@@ -560,6 +565,7 @@ def main() -> None:
     pred_df["cart_prob"] = cart_prob
 
     # ---------- Rule-based clinical classifier ----------
+    # 说明：该结果保留为阈值参照，不再作为正式主模型。
     rule_levels = rule_based_three_level(df)
     rule_dist = rule_levels.value_counts().reindex(["低", "中", "高"]).fillna(0).astype(int)
     logger.info("Rule-based level distribution: %s", rule_dist.to_dict())
@@ -579,23 +585,31 @@ def main() -> None:
     rule_rate.to_csv(tables_dir / "q2_rule_level_positive_rate.csv", index=False, encoding="utf-8-sig")
     logger.info("Rule-based 阳性率 by level:\n%s", rule_rate.to_string(index=False))
 
-    # ---------- Apriori on high-risk ----------
-    high_mask = (levels == "高")
-    if high_mask.sum() >= 20:
-        freq = apriori_high_risk(df, high_mask, tables_dir)
-        top = freq.head(15)
-        logger.info("Top frequent high-risk itemsets:\n%s", top.to_string(index=False))
-    else:
-        logger.warning("High-risk group too small (n=%d) for Apriori.", int(high_mask.sum()))
-
     # ---------- 批 4 · 两阶段分级 + 对应 Apriori ----------
+    # 这是问题 2 的正式交付主线。
     two_stage_df = two_stage_risk_level(df, seed, cfg["analysis"]["cv_folds"],
                                         tables_dir, fig_dir, logger)
     ts_high_mask = two_stage_df["stage1_high"].values
-    if ts_high_mask.sum() >= 20:
-        freq_ts = apriori_high_risk_twostage(df, ts_high_mask, tables_dir)
-        logger.info("批4 两阶段'高'组 Apriori top-10（按 lift 降序）:\n%s",
-                    freq_ts.head(10).to_string(index=False))
+    try:
+        if ts_high_mask.sum() >= 20:
+            freq_ts = apriori_high_risk_twostage(df, ts_high_mask, tables_dir)
+            logger.info("批4 两阶段'高'组 Apriori top-10（按 lift 降序）:\n%s",
+                        freq_ts.head(10).to_string(index=False))
+    except ModuleNotFoundError as exc:
+        logger.warning("Skip two-stage Apriori because optional dependency is missing: %s", exc)
+
+    # ---------- Apriori on high-risk ----------
+    # 使用完整集 Logistic 的高概率组，回答“哪些模式在高风险端真正富集”。
+    high_mask = (levels == "高")
+    try:
+        if high_mask.sum() >= 20:
+            freq = apriori_high_risk(df, high_mask, tables_dir)
+            top = freq.head(15)
+            logger.info("Top frequent high-risk itemsets:\n%s", top.to_string(index=False))
+        else:
+            logger.warning("High-risk group too small (n=%d) for Apriori.", int(high_mask.sum()))
+    except ModuleNotFoundError as exc:
+        logger.warning("Skip Logistic-high Apriori because optional dependency is missing: %s", exc)
 
 
 if __name__ == "__main__":
