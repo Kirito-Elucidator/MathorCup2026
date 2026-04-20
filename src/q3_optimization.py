@@ -11,9 +11,9 @@ Dynamics (题目口径)::
     d(k, f) = 0.03·(k-1) + 0.01·(f-5)              if f ≥ 5
     s_{m+1} = s_m · (1 - d)          (6 months × 4 weeks)
 
-Monthly cost::
+Monthly cost (we model the suggested cap as a budget constraint)::
     C_m = TCM_cost[ℓ_m] + 4 · f · ACT_cost[k]
-    TotalCost = Σ_m C_m ≤ 2000   (hard budget constraint)
+    TotalCost = Σ_m C_m ≤ 2000   (modeled management cap)
 
 Age constraint: 40–59 → k ∈ {1,2,3}; 60–79 → k ∈ {1,2}; 80–89 → k = 1.
 Activity constraint: ACT<40 → k=1; 40–59 → k∈{1,2}; ≥60 → k∈{1,2,3}.
@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 
 from .preprocess import build_clean_dataset
-from .utils import ROOT, ensure_dir, load_config, setup_logger, setup_matplotlib_zh
+from .utils import ensure_dir, load_config, setup_logger, setup_matplotlib_zh
 
 
 # Cost tables (kept in code for transparency; config holds the authoritative copy)
@@ -41,6 +41,7 @@ ACT_MINUTES = {1: 10, 2: 20, 3: 30}
 WEEKS_PER_MONTH = 4
 TOTAL_MONTHS = 6
 BUDGET = 2000
+BALANCED_EFFECTIVENESS_RATIO = 0.85
 
 
 def tcm_level_from_score(s: float) -> int:
@@ -188,9 +189,9 @@ def run_optimization(df: pd.DataFrame, logger,
     return chosen_df, all_df
 
 
-def feature_to_plan_mapping(chosen_df: pd.DataFrame) -> pd.DataFrame:
-    """Group optimal (k,f) by (age_group, s0 bucket, ACT bucket); return plan mode."""
-    d = chosen_df.copy()
+def add_plan_buckets(df: pd.DataFrame) -> pd.DataFrame:
+    """Add paper-facing buckets for summarising patient-feature to plan mappings."""
+    d = df.copy()
     d["s0_bucket"] = pd.cut(
         d["s0"], bins=[-np.inf, 50, 55, 59, 62, np.inf],
         labels=["<50", "50-54", "55-58", "59-61", ">=62"],
@@ -199,6 +200,12 @@ def feature_to_plan_mapping(chosen_df: pd.DataFrame) -> pd.DataFrame:
         d["ACT_total"], bins=[-np.inf, 40, 60, np.inf],
         labels=["<40", "40-59", ">=60"],
     )
+    return d
+
+
+def feature_to_plan_mapping(chosen_df: pd.DataFrame) -> pd.DataFrame:
+    """Group optimal (k,f) by (age_group, s0 bucket, ACT bucket); return plan mode."""
+    d = add_plan_buckets(chosen_df)
     grp = (
         d.groupby(["age_group", "s0_bucket", "ACT_bucket"], observed=True)
         .agg(
@@ -214,14 +221,90 @@ def feature_to_plan_mapping(chosen_df: pd.DataFrame) -> pd.DataFrame:
     return grp
 
 
-def sample_report(chosen_df: pd.DataFrame, all_df: pd.DataFrame, ids: list[int]) -> str:
-    lines = ["# 样本 1 / 2 / 3 最优 6 个月干预方案\n"]
+def pareto_and_balanced_plans(
+    all_df: pd.DataFrame,
+    effectiveness_ratio: float = BALANCED_EFFECTIVENESS_RATIO,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Extract each patient's Pareto front and a lower-cost balanced plan.
+
+    The balanced plan is defined as the minimum-cost Pareto-feasible action whose
+    reduction reaches at least `effectiveness_ratio` of that patient's best
+    achievable reduction under the modeled budget cap.
+    """
+    pareto_rows: list[pd.DataFrame] = []
+    balanced_rows: list[dict] = []
+
+    for sample_id, patient_df in all_df.groupby("sample_id", sort=True):
+        feas = patient_df[patient_df["feasible_budget"]].copy()
+        if feas.empty:
+            continue
+
+        costs = feas["total_cost"].to_numpy()
+        finals = feas["s_final"].to_numpy()
+        dominated = np.zeros(len(feas), dtype=bool)
+        for i in range(len(feas)):
+            dominated[i] = np.any(
+                (costs <= costs[i])
+                & (finals <= finals[i])
+                & ((costs < costs[i]) | (finals < finals[i]))
+            )
+        feas["is_pareto"] = ~dominated
+        front = feas[feas["is_pareto"]].copy().sort_values(["total_cost", "s_final"])
+        front["pareto_rank"] = np.arange(1, len(front) + 1)
+        pareto_rows.append(front)
+
+        optimal = front.sort_values(["s_final", "total_cost"]).iloc[0]
+        target_reduction = float(optimal["s_reduction"]) * effectiveness_ratio
+        balanced = (
+            front[front["s_reduction"] >= target_reduction]
+            .sort_values(["total_cost", "s_final"])
+            .iloc[0]
+            .copy()
+        )
+        balanced["optimal_k"] = int(optimal["k"])
+        balanced["optimal_f"] = int(optimal["f"])
+        balanced["optimal_s_final"] = float(optimal["s_final"])
+        balanced["optimal_total_cost"] = float(optimal["total_cost"])
+        balanced["optimal_reduction_pct"] = float(optimal["s_reduction_pct"])
+        balanced["effectiveness_target_ratio"] = effectiveness_ratio
+        balanced["target_reduction"] = target_reduction
+        balanced["cost_saving"] = float(optimal["total_cost"] - balanced["total_cost"])
+        balanced["cost_saving_pct"] = (
+            balanced["cost_saving"] / float(optimal["total_cost"])
+            if float(optimal["total_cost"]) > 0
+            else 0.0
+        )
+        balanced["reduction_retention_ratio"] = (
+            float(balanced["s_reduction"]) / float(optimal["s_reduction"])
+            if float(optimal["s_reduction"]) > 0
+            else 0.0
+        )
+        balanced["s_final_gap"] = float(balanced["s_final"] - optimal["s_final"])
+        balanced_rows.append(dict(balanced))
+
+    pareto_df = (
+        pd.concat(pareto_rows, ignore_index=True)
+        if pareto_rows
+        else pd.DataFrame(columns=list(all_df.columns) + ["is_pareto", "pareto_rank"])
+    )
+    balanced_df = pd.DataFrame(balanced_rows)
+    return pareto_df, balanced_df
+
+
+def sample_report(
+    chosen_df: pd.DataFrame,
+    balanced_df: pd.DataFrame,
+    all_df: pd.DataFrame,
+    ids: list[int],
+) -> str:
+    lines = ["# 样本 1 / 2 / 3 的疗效优先与经济均衡方案\n"]
     for sid in ids:
         sub = chosen_df[chosen_df["sample_id"] == sid]
         if sub.empty:
             lines.append(f"## 样本 ID={sid}: 非痰湿体质，本题不适用。\n")
             continue
         r = sub.iloc[0]
+        b = balanced_df[balanced_df["sample_id"] == sid].iloc[0]
         lines.append(f"## 样本 ID={sid}")
         lines.append(
             f"- 初始痰湿积分 s0 = {r['s0']:.0f}；年龄组 {int(r['age_group'])}；"
@@ -239,6 +322,12 @@ def sample_report(chosen_df: pd.DataFrame, all_df: pd.DataFrame, ids: list[int])
         lines.append(
             f"- 总成本 = {r['total_cost']:.0f} 元（预算 ≤ {BUDGET}）；"
             f"月调理级别序列 = {[int(r[f'tcm_m{m+1}']) for m in range(TOTAL_MONTHS)]}"
+        )
+        lines.append(
+            f"- **经济均衡方案**：k={int(b['k'])}，f={int(b['f'])}；"
+            f"s6 = {b['s_final']:.2f}，总成本 = {b['total_cost']:.0f} 元；"
+            f"较疗效优先节省 {b['cost_saving']:.0f} 元，保留 "
+            f"{b['reduction_retention_ratio']:.1%} 的降幅"
         )
         # top 5 candidate comparison — hand-render Markdown to avoid tabulate dep
         cand = all_df[(all_df["sample_id"] == sid) & (all_df["feasible_budget"])].copy()
@@ -289,10 +378,65 @@ def plot_cost_vs_reduction(chosen_df: pd.DataFrame, fig_dir: Path) -> None:
     ax.axvline(BUDGET, linestyle="--", color="#c0392b", lw=0.8, label="预算 2000")
     ax.set_xlabel("6 月总成本 (元)")
     ax.set_ylabel("痰湿积分下降幅度 (%)")
-    ax.set_title("Pareto: 总成本 vs 下降幅度（痰湿 cohort）")
+    ax.set_title("疗效优先方案：总成本 vs 下降幅度（痰湿 cohort）")
     ax.legend()
     fig.tight_layout()
     fig.savefig(fig_dir / "q3_pareto_cost_vs_reduction.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_balanced_tradeoff(
+    chosen_df: pd.DataFrame,
+    balanced_df: pd.DataFrame,
+    fig_dir: Path,
+) -> None:
+    merged = chosen_df.merge(
+        balanced_df[["sample_id", "total_cost", "s_reduction_pct"]],
+        on="sample_id",
+        suffixes=("_opt", "_bal"),
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.8, 4.2))
+
+    ax = axes[0]
+    ax.scatter(
+        merged["total_cost_opt"], merged["total_cost_bal"],
+        c="#4c78a8", alpha=0.75, s=28, edgecolor="white",
+    )
+    lo = min(merged["total_cost_opt"].min(), merged["total_cost_bal"].min())
+    hi = max(merged["total_cost_opt"].max(), merged["total_cost_bal"].max())
+    ax.plot([lo, hi], [lo, hi], "--", color="#777", lw=1)
+    ax.set_xlabel("疗效优先方案成本 (元)")
+    ax.set_ylabel("经济均衡方案成本 (元)")
+    ax.set_title("经济均衡方案显著降本")
+    ax.text(
+        0.04, 0.96,
+        f"平均节省 {merged['total_cost_opt'].sub(merged['total_cost_bal']).mean():.0f} 元",
+        transform=ax.transAxes, va="top", fontsize=10,
+    )
+
+    ax = axes[1]
+    ax.scatter(
+        merged["s_reduction_pct_opt"] * 100, merged["s_reduction_pct_bal"] * 100,
+        c="#f28e2b", alpha=0.75, s=28, edgecolor="white",
+    )
+    lo = min(merged["s_reduction_pct_opt"].min(), merged["s_reduction_pct_bal"].min()) * 100
+    hi = max(merged["s_reduction_pct_opt"].max(), merged["s_reduction_pct_bal"].max()) * 100
+    ax.plot([lo, hi], [lo, hi], "--", color="#777", lw=1)
+    ax.set_xlabel("疗效优先方案降幅 (%)")
+    ax.set_ylabel("经济均衡方案降幅 (%)")
+    ax.set_title("经济均衡方案保留大部分疗效")
+    retention = (
+        merged["s_reduction_pct_bal"] / merged["s_reduction_pct_opt"].replace(0, np.nan)
+    ).mean()
+    ax.text(
+        0.04, 0.96,
+        f"平均保留 {retention:.1%} 的降幅",
+        transform=ax.transAxes, va="top", fontsize=10,
+    )
+
+    fig.tight_layout()
+    fig.savefig(fig_dir / "q3_balanced_tradeoff.png", dpi=150)
     plt.close(fig)
 
 
@@ -436,6 +580,13 @@ def main() -> None:
     all_df.to_csv(tables_dir / "q3_full_enumeration.csv",
                   index=False, encoding="utf-8-sig")
 
+    pareto_df, balanced_df = pareto_and_balanced_plans(all_df)
+    pareto_df.to_csv(tables_dir / "q3_pareto_front.csv",
+                     index=False, encoding="utf-8-sig")
+    balanced_df.to_csv(tables_dir / "q3_balanced_plans.csv",
+                       index=False, encoding="utf-8-sig")
+    logger.info("Pareto-front rows=%d; balanced plans=%d", len(pareto_df), len(balanced_df))
+
     # Feature-to-plan mapping
     mapping = feature_to_plan_mapping(chosen_df)
     mapping.to_csv(tables_dir / "q3_feature_to_plan_mapping.csv",
@@ -443,13 +594,14 @@ def main() -> None:
     logger.info("Feature->plan mapping rows=%d", len(mapping))
 
     # Sample 1/2/3 report
-    report = sample_report(chosen_df, all_df, ids=[1, 2, 3])
+    report = sample_report(chosen_df, balanced_df, all_df, ids=[1, 2, 3])
     (tables_dir / "q3_sample_1_2_3.md").write_text(report, encoding="utf-8")
     logger.info("Sample 1/2/3 report written.")
 
     # Figures
     plot_plan_distribution(chosen_df, fig_dir)
     plot_cost_vs_reduction(chosen_df, fig_dir)
+    plot_balanced_tradeoff(chosen_df, balanced_df, fig_dir)
     plot_sample_trajectories(all_df, [1, 2, 3], fig_dir)
 
     # 批1 — f 上限敏感性（5 / 7 / 10 对比）
