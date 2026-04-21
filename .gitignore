@@ -7,4 +7,18 @@ data/processed/*.csv
 .DS_Store
 .venv/
 *.zip
+docs/
 
+# Markdown: keep only the root README
+*.md
+!README.md
+
+# AI / assistant local files
+.claude/
+.codex
+.codex/
+.cursor/
+.windsurf/
+.roo/
+.aider*
+*.tex
