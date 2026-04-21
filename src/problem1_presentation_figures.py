@@ -11,15 +11,33 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from .utils import ROOT, ensure_dir, load_config, setup_matplotlib_zh
+from .utils import ROOT, ensure_dir, get_cfg_path, load_config, setup_matplotlib_zh
 
 
-TABLES_DIR = ROOT / "output" / "tables"
-FIG_DIR = ROOT / "output" / "figures"
+CFG = load_config()
+TABLES_DIR = get_cfg_path(CFG, "tables_dir")
+FIG_DIR = get_cfg_path(CFG, "presentation_figures_dir")
+TITLE_PAD = 28
+SUBTITLE_Y = 1.02
+TIGHT_LAYOUT_TOP = 0.90
 
 
 def _load_csv(name: str) -> pd.DataFrame:
     return pd.read_csv(TABLES_DIR / name)
+
+
+def _apply_title_and_note(fig: plt.Figure, ax: plt.Axes, title: str, note: str) -> None:
+    ax.set_title(title, pad=TITLE_PAD)
+    ax.text(
+        0,
+        SUBTITLE_Y,
+        note,
+        transform=ax.transAxes,
+        fontsize=10,
+        color="#555555",
+        va="bottom",
+    )
+    fig.tight_layout(rect=[0, 0, 1, TIGHT_LAYOUT_TOP])
 
 
 def plot_q1a_auxiliary_focus() -> Path:
@@ -46,20 +64,16 @@ def plot_q1a_auxiliary_focus() -> Path:
     ax.set_yticklabels([labels[f] for f in plot_df["feature"]])
     ax.invert_yaxis()
     ax.set_xlabel("相对重要性（permutation importance）")
-    ax.set_title("1A 痰湿严重程度的辅助画像指标", pad=22)
-    ax.text(
-        0,
-        1.06,
+    _apply_title_and_note(
+        fig,
+        ax,
+        "1A 痰湿严重程度的辅助画像指标",
         "核心指标仍为痰湿质；下图仅展示用于辅助画像的 4 个代表性指标",
-        transform=ax.transAxes,
-        fontsize=10,
-        color="#555555",
     )
     ax.set_xlim(0, max(values) * 1.22)
     for bar, val in zip(bars, values):
         ax.text(val + 0.004, bar.get_y() + bar.get_height() / 2, f"{val:.3f}", va="center", fontsize=10)
     ax.grid(axis="x", alpha=0.2)
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = FIG_DIR / "problem1_q1a_auxiliary_focus.png"
     fig.savefig(out, dpi=160)
     plt.close(fig)
@@ -92,20 +106,16 @@ def plot_q1a_full_rank() -> Path:
     ax.set_yticklabels([label_map[f] for f in plot_df["feature"]])
     ax.invert_yaxis()
     ax.set_xlabel("相对重要性（permutation importance）")
-    ax.set_title("1A 血常规与状态指标的辅助解释力排序", pad=22)
-    ax.text(
-        0,
-        1.06,
+    _apply_title_and_note(
+        fig,
+        ax,
+        "1A 血常规与状态指标的辅助解释力排序",
         "蓝色为正文保留的辅助指标，灰色为未进入最终表述的候选指标",
-        transform=ax.transAxes,
-        fontsize=10,
-        color="#555555",
     )
     ax.set_xlim(0, max(values) * 1.18)
     for bar, val in zip(bars, values):
         ax.text(val + 0.003, bar.get_y() + bar.get_height() / 2, f"{val:.3f}", va="center", fontsize=9)
     ax.grid(axis="x", alpha=0.2)
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = FIG_DIR / "problem1_q1a_full_rank.png"
     fig.savefig(out, dpi=160)
     plt.close(fig)
@@ -143,17 +153,13 @@ def plot_q1b_key_or_log() -> Path:
     ax.axvline(1, color="k", lw=0.8, ls="--")
     ax.set_xscale("log")
     ax.set_xlabel("OR（对数坐标）")
-    ax.set_title("1B 高血脂风险关键指标", pad=22)
-    ax.text(
-        0,
-        1.06,
+    _apply_title_and_note(
+        fig,
+        ax,
+        "1B 高血脂风险关键指标",
         "红色表示风险增加，蓝色表示保护方向；对数坐标便于同时展示强弱差异",
-        transform=ax.transAxes,
-        fontsize=10,
-        color="#555555",
     )
     ax.grid(axis="x", alpha=0.2)
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = FIG_DIR / "problem1_q1b_key_or_log.png"
     fig.savefig(out, dpi=160)
     plt.close(fig)
@@ -202,17 +208,13 @@ def plot_q1c_or_focus() -> Path:
     ax.set_yticklabels(plot_df["constitution"])
     ax.axvline(1, color="k", lw=0.8, ls="--")
     ax.set_xlabel("OR（以平和质为参考）")
-    ax.set_title("1C 九种体质的相对风险方向", pad=22)
-    ax.text(
-        0,
-        1.06,
+    _apply_title_and_note(
+        fig,
+        ax,
+        "1C 九种体质的相对风险方向",
         "红色为最高风险体质，橙色为重点干预体质，蓝色为最低风险体质",
-        transform=ax.transAxes,
-        fontsize=10,
-        color="#555555",
     )
     ax.grid(axis="x", alpha=0.2)
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = FIG_DIR / "problem1_q1c_or_focus.png"
     fig.savefig(out, dpi=160)
     plt.close(fig)
@@ -250,17 +252,13 @@ def plot_q1b_earlywarning_focus() -> Path:
     ax.set_yticklabels([label_map[f] for f in plot_df["feature"]])
     ax.axvline(1, color="k", lw=0.8, ls="--")
     ax.set_xlabel("OR")
-    ax.set_title("1B 剔除血脂定义项后的辅助预警指标", pad=22)
-    ax.text(
-        0,
-        1.06,
+    _apply_title_and_note(
+        fig,
+        ax,
+        "1B 剔除血脂定义项后的辅助预警指标",
         "仅血尿酸保留稳定风险信号，适合作为提前预警的辅助指标",
-        transform=ax.transAxes,
-        fontsize=10,
-        color="#555555",
     )
     ax.grid(axis="x", alpha=0.2)
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = FIG_DIR / "problem1_q1b_earlywarning_focus.png"
     fig.savefig(out, dpi=160)
     plt.close(fig)
@@ -281,20 +279,16 @@ def plot_q1c_rate_rank() -> Path:
     bars = ax.bar(df["constitution"], rates, color=colors, edgecolor="none")
     ax.set_ylim(70, 88.5)
     ax.set_ylabel("高血脂发生率（%）")
-    ax.set_title("1C 九种体质高血脂风险排序", pad=22)
-    ax.text(
-        0,
-        1.06,
+    _apply_title_and_note(
+        fig,
+        ax,
+        "1C 九种体质高血脂风险排序",
         "红色为最高风险体质，橙色为重点干预体质，蓝色为最低风险体质",
-        transform=ax.transAxes,
-        fontsize=10,
-        color="#555555",
     )
     ax.grid(axis="y", alpha=0.2)
     for bar, rate in zip(bars, rates):
         ax.text(bar.get_x() + bar.get_width() / 2, rate + 0.25, f"{rate:.1f}%", ha="center", va="bottom", fontsize=9)
     plt.setp(ax.get_xticklabels(), rotation=20, ha="right")
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
     out = FIG_DIR / "problem1_q1c_rate_rank.png"
     fig.savefig(out, dpi=160)
     plt.close(fig)
@@ -302,8 +296,7 @@ def plot_q1c_rate_rank() -> Path:
 
 
 def main() -> None:
-    cfg = load_config()
-    setup_matplotlib_zh(cfg.get("fonts", []))
+    setup_matplotlib_zh(CFG.get("fonts", []))
     ensure_dir(FIG_DIR)
 
     outputs = [

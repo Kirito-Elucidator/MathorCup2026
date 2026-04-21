@@ -13,11 +13,18 @@ import numpy as np
 import pandas as pd
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
-from .utils import ROOT, ensure_dir, load_config, setup_matplotlib_zh
+from .utils import ROOT, ensure_dir, get_cfg_path, load_config, setup_matplotlib_zh
 
 
-TABLES_DIR = ROOT / "output" / "tables"
-FIG_DIR = ROOT / "output" / "figures"
+CFG = load_config()
+TABLES_DIR = get_cfg_path(CFG, "tables_dir")
+FIG_DIR = get_cfg_path(CFG, "presentation_figures_dir")
+TITLE_PAD = 28
+SUBTITLE_Y = 1.02
+AX_TOP = 0.90
+FIG_TITLE_Y = 0.99
+FIG_SUBTITLE_Y = 0.91
+FIG_TOP = 0.80
 
 
 def _load_csv(name: str) -> pd.DataFrame:
@@ -26,6 +33,33 @@ def _load_csv(name: str) -> pd.DataFrame:
 
 def _load_json(name: str) -> dict:
     return json.loads((TABLES_DIR / name).read_text(encoding="utf-8"))
+
+
+def _apply_ax_title_and_note(fig: plt.Figure, ax: plt.Axes, title: str, note: str, *, rect_bottom: float = 0.0) -> None:
+    ax.set_title(title, pad=TITLE_PAD)
+    ax.text(
+        0,
+        SUBTITLE_Y,
+        note,
+        transform=ax.transAxes,
+        fontsize=10,
+        color="#555555",
+        va="bottom",
+    )
+    fig.tight_layout(rect=[0, rect_bottom, 1, AX_TOP])
+
+
+def _apply_fig_title_and_note(fig: plt.Figure, title: str, note: str) -> None:
+    fig.suptitle(title, fontsize=16, weight="bold", y=FIG_TITLE_Y)
+    fig.text(
+        0.5,
+        FIG_SUBTITLE_Y,
+        note,
+        ha="center",
+        fontsize=10.5,
+        color="#555555",
+    )
+    fig.tight_layout(rect=[0, 0, 1, FIG_TOP])
 
 
 def _draw_box(ax, x: float, y: float, w: float, h: float, color: str, title: str, lines: list[str]) -> None:
@@ -111,30 +145,30 @@ def plot_problem2_model_framework() -> Path:
     )
     _draw_box(
         ax,
-        0.34,
-        0.24,
-        0.30,
-        0.21,
+        0.355,
+        0.27,
+        0.29,
+        0.18,
         "#fff0b3",
         "阶段 2：非高危再分流",
         ["去除 TC/TG/LDL-C/HDL-C", "Early-warning Logistic", f"Youden 阈值 τ={tau:.3f}，CV AUC={auc:.3f}"],
     )
     _draw_box(
         ax,
-        0.10,
-        0.05,
-        0.24,
-        0.20,
+        0.07,
+        0.02,
+        0.22,
+        0.17,
         "#cdeccf",
         "相对低风险层",
         [f"{low_n} 人（{low_n / 1000:.1%}）", f"阳性率 {low_rate:.1%}", "常规监测与生活方式管理"],
     )
     _draw_box(
         ax,
-        0.66,
-        0.05,
-        0.24,
-        0.20,
+        0.71,
+        0.02,
+        0.22,
+        0.17,
         "#ffd59e",
         "中风险层",
         [f"{med_n} 人（{med_n / 1000:.1%}）", f"阳性率 {med_rate:.1%}", "建议复查并升级干预"],
@@ -143,7 +177,7 @@ def plot_problem2_model_framework() -> Path:
     arrows = [
         ((0.24, 0.52), (0.32, 0.70), "全部样本进入阶段 1"),
         ((0.64, 0.72), (0.72, 0.72), "直接判为高风险"),
-        ((0.48, 0.60), (0.48, 0.45), "非高危样本 892 人进入阶段 2"),
+        ((0.50, 0.60), (0.50, 0.45), "非高危样本 892 人进入阶段 2"),
     ]
     for start, end, text in arrows:
         arrow = FancyArrowPatch(start, end, arrowstyle="-|>", mutation_scale=14, lw=1.6, color="#555555")
@@ -153,14 +187,14 @@ def plot_problem2_model_framework() -> Path:
         ax.text(mid_x, mid_y + 0.03, text, ha="center", va="center", fontsize=10, color="#555555")
 
     split_arrows = [
-        ((0.42, 0.24), (0.28, 0.25)),
-        ((0.56, 0.24), (0.74, 0.25)),
+        ((0.43, 0.27), (0.26, 0.24)),
+        ((0.57, 0.27), (0.81, 0.24)),
     ]
     for start, end in split_arrows:
         arrow = FancyArrowPatch(start, end, arrowstyle="-|>", mutation_scale=14, lw=1.6, color="#555555")
         ax.add_patch(arrow)
 
-    ax.text(0.50, 0.14, "按阶段 2 阈值进一步划分为中风险层与相对低风险层", ha="center", fontsize=10, color="#555555")
+    ax.text(0.50, 0.13, "按阶段 2 阈值进一步划分为中风险层与相对低风险层", ha="center", fontsize=10, color="#555555")
 
     ax.text(
         0.5,
@@ -227,16 +261,11 @@ def plot_problem2_two_stage_outcome() -> Path:
         )
     ax.legend(frameon=False, loc="upper left")
 
-    fig.suptitle("双阶递进式三级风险金字塔模型的分层效果", fontsize=16, weight="bold", y=1.02)
-    fig.text(
-        0.5,
-        0.96,
+    _apply_fig_title_and_note(
+        fig,
+        "双阶递进式三级风险金字塔模型的分层效果",
         "高风险层仅占 10.8%，但阳性率达到 100.0%，同时保持低 < 中 < 高的清晰梯度。",
-        ha="center",
-        fontsize=10.5,
-        color="#555555",
     )
-    fig.tight_layout()
     out = FIG_DIR / "problem2_two_stage_outcome.png"
     fig.savefig(out, dpi=160, bbox_inches="tight")
     plt.close(fig)
@@ -273,14 +302,12 @@ def plot_problem2_core_itemsets() -> Path:
     ax.set_yticks(y)
     ax.set_yticklabels([label_map.get(name, name) for name in plot_df["itemset"]])
     ax.set_xlabel("Lift（相对全样本的高风险富集倍数）")
-    ax.set_title("高风险端真正富集的核心特征组合", pad=22)
-    ax.text(
-        0,
-        1.06,
+    _apply_ax_title_and_note(
+        fig,
+        ax,
+        "高风险端真正富集的核心特征组合",
         "主富集模式集中在血脂双异常及其与年龄、活动状态的共现，而不是痰湿体质本身。",
-        transform=ax.transAxes,
-        fontsize=10,
-        color="#555555",
+        rect_bottom=0.02,
     )
     ax.set_xlim(0, max(lift) * 1.22)
     ax.grid(axis="x", alpha=0.18)
@@ -306,7 +333,6 @@ def plot_problem2_core_itemsets() -> Path:
             color="#666666",
         )
 
-    fig.tight_layout(rect=[0, 0.02, 1, 0.96])
     out = FIG_DIR / "problem2_core_itemsets.png"
     fig.savefig(out, dpi=160, bbox_inches="tight")
     plt.close(fig)
@@ -314,8 +340,7 @@ def plot_problem2_core_itemsets() -> Path:
 
 
 def main() -> None:
-    cfg = load_config()
-    setup_matplotlib_zh(cfg.get("fonts", []))
+    setup_matplotlib_zh(CFG.get("fonts", []))
     ensure_dir(FIG_DIR)
 
     outputs = [

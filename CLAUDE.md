@@ -46,7 +46,8 @@ python -m src.problem2_presentation_figures
 - **没有** `src.run_all.py`，不要再按旧文档调用。
 - 输出主目录：
   - 表：`output/tables/`
-  - 图：`output/figures/`
+  - 展示图：`output/figures/presentation/`
+  - 支撑诊断图：`output/figures/supporting/`
   - 日志：`output/logs/`
 
 ## 当前代码结构（以仓库现状为准）
@@ -64,8 +65,11 @@ MathorCup2026/
 ├── docs/
 ├── output/
 │   ├── figures/
+│   │   ├── presentation/
+│   │   └── supporting/
 │   ├── logs/
 │   └── tables/
+│       └── supporting/
 └── src/
     ├── inspect_data.py
     ├── preprocess.py

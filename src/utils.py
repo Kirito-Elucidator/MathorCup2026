@@ -14,17 +14,27 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def resolve_path(path: str | Path) -> Path:
+    pp = Path(path)
+    return pp if pp.is_absolute() else ROOT / pp
+
+
 def load_config(path: str | Path = "config/config.yaml") -> dict:
-    cfg_path = ROOT / path if not Path(path).is_absolute() else Path(path)
+    cfg_path = resolve_path(path)
     with cfg_path.open("r", encoding="utf-8") as fh:
         return yaml.safe_load(fh)
 
 
 def ensure_dir(p: str | Path) -> Path:
-    pp = Path(p)
-    if not pp.is_absolute():
-        pp = ROOT / pp
+    pp = resolve_path(p)
     pp.mkdir(parents=True, exist_ok=True)
+    return pp
+
+
+def get_cfg_path(cfg: dict, key: str, *, ensure: bool = False) -> Path:
+    pp = resolve_path(cfg["paths"][key])
+    if ensure:
+        pp.mkdir(parents=True, exist_ok=True)
     return pp
 
 
@@ -38,9 +48,7 @@ def setup_logger(name: str = "mathorcup", log_file: str | Path | None = None) ->
     ch.setFormatter(fmt)
     logger.addHandler(ch)
     if log_file is not None:
-        log_path = Path(log_file)
-        if not log_path.is_absolute():
-            log_path = ROOT / log_path
+        log_path = resolve_path(log_file)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setFormatter(fmt)
@@ -67,9 +75,7 @@ def setup_matplotlib_zh(font_candidates: list[str]) -> None:
 
 
 def save_json(obj: Any, path: str | Path) -> None:
-    pp = Path(path)
-    if not pp.is_absolute():
-        pp = ROOT / pp
+    pp = resolve_path(path)
     pp.parent.mkdir(parents=True, exist_ok=True)
     with pp.open("w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=2, default=str)

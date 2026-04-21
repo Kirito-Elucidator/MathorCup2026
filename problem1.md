@@ -130,36 +130,36 @@
 
 ### 图 1 痰湿严重程度的辅助画像指标
 
-![图1：痰湿严重程度的辅助画像指标](output/figures/problem1_q1a_auxiliary_focus.png)
+![图1：痰湿严重程度的辅助画像指标](output/figures/presentation/problem1_q1a_auxiliary_focus.png)
 
 *图 1 说明：这张图直接聚焦正文保留的 4 个辅助画像变量，即 `BMI`、`glucose`、`TC`、`HDL_C`。它们可以帮助形成痰湿人群的定量画像，适合用于竞赛论文中的辅助描述，但不宜上升为强预测结论。*
 
 ### 图 2 1A 候选指标的辅助解释力排序
 
-![图2：1A 候选指标的辅助解释力排序](output/figures/problem1_q1a_full_rank.png)
+![图2：1A 候选指标的辅助解释力排序](output/figures/presentation/problem1_q1a_full_rank.png)
 
 *图 2 说明：这张图把 1A 的全部候选指标按辅助解释力排了一次序，蓝色部分是正文保留的辅助画像变量，灰色部分则不再展开。它服务于“核心指标仍是 `痰湿质` 本身，但可以补充一组次级量化画像指标”的写法。*
 
 ### 图 3 高血脂风险关键指标
 
-![图3：高血脂风险关键指标](output/figures/problem1_q1b_key_or_log.png)
+![图3：高血脂风险关键指标](output/figures/presentation/problem1_q1b_key_or_log.png)
 
 *图 3 说明：这张图使用对数坐标重新展示 `TG`、`TC`、`LDL_C`、`HDL_C`、`uric_acid` 的 OR，既保留了真实差异，又避免 `TG` 过大导致其他指标被“压扁”。*
 
 ### 图 4 剔除血脂定义项后的辅助预警指标
 
-![图4：剔除血脂定义项后的辅助预警指标](output/figures/problem1_q1b_earlywarning_focus.png)
+![图4：剔除血脂定义项后的辅助预警指标](output/figures/presentation/problem1_q1b_earlywarning_focus.png)
 
 *图 4 说明：在更强调“提前预警”的口径下，仅 `uric_acid` 还保留稳定风险信号，因此它是正文中最值得保留的辅助预警指标。*
 
 ### 图 5 九种体质高血脂风险排序
 
-![图5：九种体质高血脂风险排序](output/figures/problem1_q1c_rate_rank.png)
+![图5：九种体质高血脂风险排序](output/figures/presentation/problem1_q1c_rate_rank.png)
 
 *图 5 说明：这张图直接把九种体质的高血脂发生率从高到低排出来，最适合支撑“阳虚质最高、气郁质最低、痰湿质是重点管理体质”的正文结论。这里的重点管理是任务设定与管理对象意义，不是问题 2 中最富集的风险组合结论。*
 
 ### 图 6 九种体质的相对风险方向
 
-![图6：九种体质的相对风险方向](output/figures/problem1_q1c_or_focus.png)
+![图6：九种体质的相对风险方向](output/figures/presentation/problem1_q1c_or_focus.png)
 
 *图 6 说明：这张图以平和质为参考，补充展示阳虚质、痰湿质、气郁质在模型中的相对位置，用来加强图 5 的排序结论。*

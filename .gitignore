@@ -6,3 +6,5 @@ data/processed/*.csv
 !data/processed/.gitkeep
 .DS_Store
 .venv/
+*.zip
+

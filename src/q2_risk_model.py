@@ -42,7 +42,7 @@ from .preprocess import (
     CONSTITUTION_SHORT,
     build_clean_dataset,
 )
-from .utils import ROOT, ensure_dir, load_config, save_json, setup_logger, setup_matplotlib_zh
+from .utils import ensure_dir, get_cfg_path, load_config, save_json, setup_logger, setup_matplotlib_zh
 
 
 # Feature set: Phase 1 key indicators + constitution dummies + covariates
@@ -276,7 +276,7 @@ def stage1_hard_rule(df: pd.DataFrame) -> pd.Series:
 
 
 def two_stage_risk_level(df: pd.DataFrame, seed: int, cv_folds: int,
-                         tables_dir: Path, fig_dir: Path, logger) -> pd.DataFrame:
+                         tables_dir: Path, supporting_fig_dir: Path, logger) -> pd.DataFrame:
     """批 4 · 两阶段分级：
       阶段 1 硬规则 → 高；阶段 2 在**非高子集**用预警特征 Logistic，Youden 阈值切中/低。
     输出 `q2_two_stage_predictions.csv`、`q2_two_stage_thresholds.json`、
@@ -391,7 +391,7 @@ def two_stage_risk_level(df: pd.DataFrame, seed: int, cv_folds: int,
     ax.set_ylabel("P(y_hyperlipid=1)")
     ax.legend()
     fig.tight_layout()
-    fig.savefig(fig_dir / "q2_two_stage_distribution.png", dpi=150)
+    fig.savefig(supporting_fig_dir / "q2_two_stage_distribution.png", dpi=150)
     plt.close(fig)
 
     logger.info("批4 两阶段分布: %s", counts.to_dict())
@@ -480,9 +480,10 @@ def plot_level_distribution(levels: np.ndarray, fig_dir: Path) -> None:
 def main() -> None:
     cfg = load_config()
     setup_matplotlib_zh(cfg.get("fonts", []))
-    logger = setup_logger("q2", Path(cfg["paths"]["logs_dir"]) / "q2.log")
-    tables_dir = ensure_dir(cfg["paths"]["tables_dir"])
-    fig_dir = ensure_dir(cfg["paths"]["figures_dir"])
+    logger = setup_logger("q2", get_cfg_path(cfg, "logs_dir") / "q2.log")
+    core_tables_dir = ensure_dir(get_cfg_path(cfg, "tables_dir"))
+    supporting_tables_dir = ensure_dir(get_cfg_path(cfg, "supporting_tables_dir"))
+    supporting_fig_dir = ensure_dir(get_cfg_path(cfg, "supporting_figures_dir"))
     seed = cfg["analysis"]["random_seed"]
 
     df = build_clean_dataset(cfg, logger)
@@ -493,7 +494,7 @@ def main() -> None:
     logger.info("CV Logistic (full, 含 TC/TG/LDL/HDL) — AUC=%.3f±%.3f, Brier=%.3f±%.3f",
                 cv_scores["auc_mean"], cv_scores["auc_std"],
                 cv_scores["brier_mean"], cv_scores["brier_std"])
-    save_json(cv_scores, tables_dir / "q2_logistic_cv.json")
+    save_json(cv_scores, supporting_tables_dir / "q2_logistic_cv.json")
 
     # ---------- Early-warning Logistic（剔除血脂判定式变量，反映真正预警力） ----------
     X_ew, y_ew, feat_ew = build_early_warning_matrix(df)
@@ -501,14 +502,14 @@ def main() -> None:
     logger.info("CV Logistic (early-warning, 无 TC/TG/LDL/HDL) — AUC=%.3f±%.3f, Brier=%.3f±%.3f",
                 cv_ew["auc_mean"], cv_ew["auc_std"],
                 cv_ew["brier_mean"], cv_ew["brier_std"])
-    save_json(cv_ew, tables_dir / "q2_logistic_earlywarning_cv.json")
+    save_json(cv_ew, supporting_tables_dir / "q2_logistic_earlywarning_cv.json")
     _, _, coef_ew_df = fit_logistic(X_ew, y_ew, seed)
-    coef_ew_df.to_csv(tables_dir / "q2_logistic_earlywarning_coefficients.csv",
+    coef_ew_df.to_csv(supporting_tables_dir / "q2_logistic_earlywarning_coefficients.csv",
                       index=False, encoding="utf-8-sig")
 
     # Full-sample fit for coefficients + thresholds
     model, scaler, coef_df = fit_logistic(X, y, seed)
-    coef_df.to_csv(tables_dir / "q2_logistic_coefficients.csv", index=False, encoding="utf-8-sig")
+    coef_df.to_csv(supporting_tables_dir / "q2_logistic_coefficients.csv", index=False, encoding="utf-8-sig")
 
     continuous = [c for c in X.columns if not c.startswith("dummy_") and c not in BASE_COVARIATES]
     Xs = X.copy()
@@ -523,24 +524,24 @@ def main() -> None:
     thresholds = choose_thresholds(y.values, prob)
     logger.info("Chosen thresholds: τ_L=%.3f, τ_H=%.3f (Youden=%.3f)",
                 thresholds["tau_low"], thresholds["tau_high"], thresholds["youden"])
-    save_json({**thresholds, "auc": auc, "brier": brier}, tables_dir / "q2_risk_thresholds.json")
+    save_json({**thresholds, "auc": auc, "brier": brier}, supporting_tables_dir / "q2_risk_thresholds.json")
 
     # Level assignments
     levels = label_3level(prob, thresholds)
     pred_df = df[["sample_id", "constitution_label", "s_tanshi", "ACT_total", "y_hyperlipid"]].copy()
     pred_df["prob"] = prob
     pred_df["risk_level"] = levels
-    pred_df.to_csv(tables_dir / "q2_risk_level_predictions.csv", index=False, encoding="utf-8-sig")
+    pred_df.to_csv(supporting_tables_dir / "q2_risk_level_predictions.csv", index=False, encoding="utf-8-sig")
     logger.info("Level distribution: %s", pd.Series(levels).value_counts().to_dict())
-    plot_level_distribution(levels, fig_dir)
-    plot_roc(y.values, prob, auc, fig_dir)
+    plot_level_distribution(levels, supporting_fig_dir)
+    plot_roc(y.values, prob, auc, supporting_fig_dir)
 
     # ---------- CART 路线：独立二分类（直接拟合 y_hyperlipid） ----------
     # 说明：CART 只保留为支撑诊断，用于证明血脂阈值判定式几乎可被直接重建，
     # 不再承担正式三级分层结论。
     tree, rules = fit_cart_binary(X, y, seed)
-    (tables_dir / "q2_cart_rules.txt").write_text(rules, encoding="utf-8")
-    plot_tree_fig(tree, feat_cols, fig_dir)
+    (supporting_tables_dir / "q2_cart_rules.txt").write_text(rules, encoding="utf-8")
+    plot_tree_fig(tree, feat_cols, supporting_fig_dir)
     cart_prob = tree.predict_proba(X.values)[:, 1]
     cart_auc = roc_auc_score(y.values, cart_prob)
     cart_brier = brier_score_loss(y.values, cart_prob)
@@ -560,7 +561,7 @@ def main() -> None:
         {"auc": cart_auc, "brier": cart_brier, "accuracy": cart_acc,
          "cv_auc_mean": float(cart_cv_auc.mean()),
          "cv_auc_std": float(cart_cv_auc.std())},
-        tables_dir / "q2_cart_metrics.json",
+        supporting_tables_dir / "q2_cart_metrics.json",
     )
     pred_df["cart_prob"] = cart_prob
 
@@ -570,11 +571,11 @@ def main() -> None:
     rule_dist = rule_levels.value_counts().reindex(["低", "中", "高"]).fillna(0).astype(int)
     logger.info("Rule-based level distribution: %s", rule_dist.to_dict())
     pred_df["rule_risk_level"] = rule_levels.values
-    pred_df.to_csv(tables_dir / "q2_risk_level_predictions.csv", index=False, encoding="utf-8-sig")
+    pred_df.to_csv(supporting_tables_dir / "q2_risk_level_predictions.csv", index=False, encoding="utf-8-sig")
     # cross-tab Logistic vs rule-based
     ct = pd.crosstab(pred_df["risk_level"], pred_df["rule_risk_level"],
                      rownames=["Logistic"], colnames=["Rule-based"], margins=True)
-    ct.to_csv(tables_dir / "q2_logistic_vs_rule.csv", encoding="utf-8-sig")
+    ct.to_csv(supporting_tables_dir / "q2_logistic_vs_rule.csv", encoding="utf-8-sig")
     logger.info("Logistic vs Rule-based confusion:\n%s", ct.to_string())
 
     # Rule-based "positive rate" per level (sanity: should ascend 低→中→高)
@@ -582,17 +583,17 @@ def main() -> None:
         pred_df.groupby("rule_risk_level")["y_hyperlipid"].agg(["count", "mean"])
         .reset_index().rename(columns={"mean": "pos_rate"})
     )
-    rule_rate.to_csv(tables_dir / "q2_rule_level_positive_rate.csv", index=False, encoding="utf-8-sig")
+    rule_rate.to_csv(supporting_tables_dir / "q2_rule_level_positive_rate.csv", index=False, encoding="utf-8-sig")
     logger.info("Rule-based 阳性率 by level:\n%s", rule_rate.to_string(index=False))
 
     # ---------- 批 4 · 两阶段分级 + 对应 Apriori ----------
     # 这是问题 2 的正式交付主线。
     two_stage_df = two_stage_risk_level(df, seed, cfg["analysis"]["cv_folds"],
-                                        tables_dir, fig_dir, logger)
+                                        core_tables_dir, supporting_fig_dir, logger)
     ts_high_mask = two_stage_df["stage1_high"].values
     try:
         if ts_high_mask.sum() >= 20:
-            freq_ts = apriori_high_risk_twostage(df, ts_high_mask, tables_dir)
+            freq_ts = apriori_high_risk_twostage(df, ts_high_mask, supporting_tables_dir)
             logger.info("批4 两阶段'高'组 Apriori top-10（按 lift 降序）:\n%s",
                         freq_ts.head(10).to_string(index=False))
     except ModuleNotFoundError as exc:
@@ -603,7 +604,7 @@ def main() -> None:
     high_mask = (levels == "高")
     try:
         if high_mask.sum() >= 20:
-            freq = apriori_high_risk(df, high_mask, tables_dir)
+            freq = apriori_high_risk(df, high_mask, core_tables_dir)
             top = freq.head(15)
             logger.info("Top frequent high-risk itemsets:\n%s", top.to_string(index=False))
         else:

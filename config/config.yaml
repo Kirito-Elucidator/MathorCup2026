@@ -5,6 +5,9 @@ paths:
   modeling_data: "data/processed/modeling.csv"
   tables_dir: "output/tables"
   figures_dir: "output/figures"
+  presentation_figures_dir: "output/figures/presentation"
+  supporting_tables_dir: "output/tables/supporting"
+  supporting_figures_dir: "output/figures/supporting"
   logs_dir: "output/logs"
   docs_dir: "docs"
 

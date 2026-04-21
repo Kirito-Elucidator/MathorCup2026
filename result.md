@@ -154,9 +154,9 @@
 
 ### 产出
 
-- 正式交付：`output/tables/q2_two_stage_{predictions,thresholds}.csv/.json`、`q2_two_stage_level_positive_rate.csv`
-- 支撑诊断：`output/tables/q2_logistic_{coefficients,cv,earlywarning_cv,earlywarning_coefficients}.{csv,json}`、`q2_risk_{thresholds,level_predictions}.{json,csv}`、`q2_cart_{rules.txt,metrics.json}`、`q2_{rule_level_positive_rate,logistic_vs_rule,high_risk_itemsets,high_risk_itemsets_twostage}.csv`
-- 图：`output/figures/q2_{roc,cart_tree,level_distribution,two_stage_distribution}.png`
+- 正式交付：`output/tables/q2_two_stage_{predictions,thresholds}.csv/.json`、`q2_two_stage_level_positive_rate.csv`、`q2_high_risk_itemsets.csv`
+- 支撑诊断：`output/tables/supporting/q2_logistic_{coefficients,cv,earlywarning_cv,earlywarning_coefficients}.{csv,json}`、`output/tables/supporting/q2_risk_{thresholds,level_predictions}.{json,csv}`、`output/tables/supporting/q2_cart_{rules.txt,metrics.json,thresholds.json}`、`output/tables/supporting/q2_{rule_level_positive_rate,logistic_vs_rule,high_risk_itemsets_twostage}.csv`
+- 图：`output/figures/supporting/q2_{roc,cart_tree,level_distribution,two_stage_distribution}.png`
 
 ---
 
