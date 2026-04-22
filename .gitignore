@@ -9,6 +9,7 @@ data/processed/*.csv
 .venv/
 *.zip
 docs/
+!docs/2026年第十六届MathorCup数学应用挑战赛题目—C题.pdf
 
 # Markdown: keep only the root README
 *.md
